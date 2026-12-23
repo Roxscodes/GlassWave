@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GlassWave</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Dynamic ambient album-art glow behind the frosted glass -->
+  <div id="ambientBg" class="ambient-bg"></div>
+
+  <div class="app-shell">
+    <!-- LEFT SPOTIFY-STYLE GLASS SIDEBAR -->
+    <aside class="sidebar glass-panel">
+      <div class="nav-group">
+        <button class="nav-btn active" data-view="home">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M12.5 3.247a1 1 0 0 0-1 0L4 7.577V20h4.5v-6a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v6H20V7.577l-7.5-4.33z"/></svg>
+          <span>Home</span>
+        </button>
+        <button class="nav-btn" data-view="search">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <span>Search</span>
+        </button>
+        <button class="nav-btn" data-view="local">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <span>Local Files</span>
+        </button>
+      </div>
+
+      <div class="library-card">
+        <div class="library-header">
+          <span class="library-title">Your Library</span>
+          <button id="openPlaylistModalBtn" class="icon-btn" title="Create playlist">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </div>
+
+        <div id="newPlaylistBox" class="new-playlist-box hidden">
+          <input id="newPlaylistInput" type="text" placeholder="Playlist name..." />
+          <button id="createPlaylistBtn" class="pill-btn accent">Create</button>
+        </div>
+
+        <div id="playlistList" class="playlist-list"></div>
+      </div>
+    </aside>
+
+    <!-- MAIN CONTENT PANE -->
+    <main class="main-pane glass-panel">
+      <header class="top-bar">
+        <form id="searchForm" class="search-pill">
+          <svg class="search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="searchInput" type="text" placeholder="What do you want to play? (Search or paste YouTube / SoundCloud / Bandcamp URL)" autocomplete="off" />
+        </form>
+
+        <div class="platform-pills" id="platformPills">
+          <button class="chip active" data-platform="all">All</button>
+          <button class="chip" data-platform="youtube">YouTube</button>
+          <button class="chip" data-platform="soundcloud">SoundCloud</button>
+          <button class="chip" data-platform="bandcamp">Bandcamp</button>
+          <button class="chip" data-platform="local">Local</button>
+        </div>
+      </header>
+
+      <div id="toast" class="toast hidden"></div>
+
+      <section id="contentArea" class="content-area"></section>
+    </main>
+
+    <!-- RIGHT TOGGLEABLE GLASS PANEL (SYNCED LYRICS / QUEUE) -->
+    <aside id="sideDrawer" class="side-drawer glass-panel hidden">
+      <div class="drawer-header">
+        <div class="drawer-tabs">
+          <button class="drawer-tab active" data-drawer="lyrics">Lyrics</button>
+          <button class="drawer-tab" data-drawer="queue">Queue</button>
+        </div>
+        <button id="closeDrawerBtn" class="icon-btn" title="Close">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div id="drawerBody" class="drawer-body"></div>
+    </aside>
+  </div>
+
+  <!-- SPOTIFY-STYLE BOTTOM GLASS PLAYER BAR -->
+  <footer class="player-bar glass-panel">
+    <!-- Left: Now Playing -->
+    <div class="player-left">
+      <div id="npCoverWrap" class="np-cover-wrap">
+        <img id="npCover" class="np-cover hidden" alt="" />
+        <div id="npCoverFallback" class="np-cover-fallback">♫</div>
+      </div>
+      <div class="np-meta">
+        <div id="npTitle" class="np-title">Nothing playing</div>
+        <div id="npArtist" class="np-artist">Search a track to start streaming</div>
+      </div>
+      <span id="npBadge" class="badge hidden"></span>
+    </div>
+
+    <!-- Center: Transport + Visualizer directly ABOVE the right side of the timeline -->
+    <div class="player-center">
+      <div class="transport-row">
+        <div class="transport-buttons">
+          <button id="shuffleBtn" class="icon-btn" title="Shuffle">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>
+          </button>
+          <button id="prevBtn" class="icon-btn" title="Previous">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>
+          </button>
+          <button id="playPauseBtn" class="play-circle" title="Play / Pause">
+            <svg id="playIcon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+            <svg id="pauseIcon" class="hidden" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>
+          </button>
+          <button id="nextBtn" class="icon-btn" title="Next">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+          </button>
+          <button id="repeatBtn" class="icon-btn" title="Repeat">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 1l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 23l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+          </button>
+        </div>
+
+        <!-- Non-circle slim vertical EQ visualizer anchored right ABOVE the right side of the timeline -->
+        <canvas id="eqCanvas" class="timeline-eq" width="180" height="28"></canvas>
+      </div>
+
+      <div class="timeline-row">
+        <span id="curTime" class="time-label">0:00</span>
+        <div id="timelineTrack" class="timeline-track">
+          <div id="timelineFill" class="timeline-fill"></div>
+          <div id="timelineThumb" class="timeline-thumb"></div>
+        </div>
+        <span id="durTime" class="time-label">0:00</span>
+      </div>
+    </div>
+
+    <!-- Right: Lyrics, Queue, Volume -->
+    <div class="player-right">
+      <button id="lyricsToggleBtn" class="icon-btn" title="Synced Lyrics">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v4M8 23h8"/></svg>
+      </button>
+      <button id="queueToggleBtn" class="icon-btn" title="Queue">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h12M3 18h12M19 14v6M16 17h6"/></svg>
+      </button>
+      <div class="volume-control">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+        <input id="volumeSlider" type="range" min="0" max="1" step="0.01" value="0.85" />
+      </div>
+    </div>
+  </footer>
+
+  <audio id="audio" crossorigin="anonymous" preload="auto"></audio>
+  <script src="app.js"></script>
+</body>
+</html>
