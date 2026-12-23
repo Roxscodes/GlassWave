@@ -15,7 +15,15 @@ use tauri::{Manager, State};
 struct AppState {
     db: Mutex<Db>,
     cache_dir: PathBuf,
+    bin_dir: PathBuf,
     audio_port: u16,
+}
+
+#[tauri::command]
+fn ensure_audio_engine(state: State<'_, AppState>) -> Result<bool, String> {
+    let existed = state.bin_dir.join(providers::ytdlp_filename()).exists();
+    providers::ensure_ytdlp(&state.bin_dir)?;
+    Ok(!existed)
 }
 
 #[tauri::command]
@@ -24,7 +32,7 @@ fn search_tracks(state: State<'_, AppState>, query: String, platform: String) ->
         let db = state.db.lock().map_err(|_| "DB lock error")?;
         return Ok(db.list_local_tracks(&query));
     }
-    providers::search_remote(&query, &platform, 8)
+    providers::search_remote(&query, &platform, 8, &state.bin_dir)
 }
 
 #[tauri::command]
@@ -51,7 +59,7 @@ fn prepare_track(state: State<'_, AppState>, track: Track) -> Result<PlayReadyRe
         }
     }
 
-    let downloaded = providers::download_to_cache(&track.source_id, &state.cache_dir)?;
+    let downloaded = providers::download_to_cache(&track.source_id, &state.cache_dir, &state.bin_dir)?;
     let path_str = downloaded.to_string_lossy().into_owned();
 
     {
@@ -164,11 +172,13 @@ fn main() {
             let _ = std::fs::create_dir_all(&app_data);
             let db_path = app_data.join("glasswave.db");
             let cache_dir = app_data.join("cache");
+            let bin_dir = app_data.join("bin");
             let db = Db::open(&db_path).expect("Failed to open SQLite database");
 
             app.manage(AppState {
                 db: Mutex::new(db),
                 cache_dir,
+                bin_dir,
                 audio_port,
             });
 
@@ -190,6 +200,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            ensure_audio_engine,
             search_tracks,
             prepare_track,
             get_lyrics,

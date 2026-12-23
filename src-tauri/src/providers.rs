@@ -3,6 +3,7 @@ use serde::Deserialize;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -25,26 +26,95 @@ struct YtDlpThumb {
     url: String,
 }
 
-pub fn search_remote(query: &str, platform: &str, limit: usize) -> Result<Vec<Track>, String> {
+pub fn ytdlp_filename() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    }
+}
+
+fn ytdlp_download_url() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+    } else if cfg!(target_os = "macos") {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+    } else {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+    }
+}
+
+/// Ensures a self-contained yt-dlp binary exists in `bin_dir`.
+/// Automatically downloads the official binary on first launch — zero PATH setup required.
+pub fn ensure_ytdlp(bin_dir: &Path) -> Result<PathBuf, String> {
+    let target = bin_dir.join(ytdlp_filename());
+    if target.exists() {
+        if let Ok(meta) = fs::metadata(&target) {
+            if meta.len() > 100_000 {
+                return Ok(target);
+            }
+        }
+    }
+
+    fs::create_dir_all(bin_dir).map_err(|e| format!("Failed to create bin folder: {e}"))?;
+    let tmp_path = bin_dir.join(format!("{}.tmp", ytdlp_filename()));
+
+    let resp = ureq::get(ytdlp_download_url())
+        .set("User-Agent", "GlassWave/0.1")
+        .call()
+        .map_err(|e| format!("Failed to download audio engine (yt-dlp): {e}"))?;
+
+    let mut reader = resp.into_reader();
+    let mut file = fs::File::create(&tmp_path)
+        .map_err(|e| format!("Failed to write audio engine file: {e}"))?;
+    io::copy(&mut reader, &mut file)
+        .map_err(|e| format!("Failed while saving audio engine: {e}"))?;
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&tmp_path)
+            .map_err(|e| format!("Failed to read permissions: {e}"))?
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&tmp_path, perms)
+            .map_err(|e| format!("Failed to make audio engine executable: {e}"))?;
+    }
+
+    fs::rename(&tmp_path, &target)
+        .map_err(|e| format!("Failed to finalize audio engine binary: {e}"))?;
+
+    Ok(target)
+}
+
+pub fn search_remote(
+    query: &str,
+    platform: &str,
+    limit: usize,
+    bin_dir: &Path,
+) -> Result<Vec<Track>, String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
 
+    let ytdlp_path = ensure_ytdlp(bin_dir)?;
+
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return resolve_url(trimmed);
+        return resolve_url(trimmed, &ytdlp_path);
     }
 
     let mut results = Vec::new();
     match platform.to_ascii_lowercase().as_str() {
-        "youtube" => results = ytdlp_search("youtube", trimmed, limit)?,
-        "soundcloud" => results = ytdlp_search("soundcloud", trimmed, limit)?,
+        "youtube" => results = ytdlp_search(&ytdlp_path, "youtube", trimmed, limit)?,
+        "soundcloud" => results = ytdlp_search(&ytdlp_path, "soundcloud", trimmed, limit)?,
         "bandcamp" => results = search_bandcamp(trimmed, limit)?,
         _ => {
-            if let Ok(mut yt) = ytdlp_search("youtube", trimmed, limit) {
+            if let Ok(mut yt) = ytdlp_search(&ytdlp_path, "youtube", trimmed, limit) {
                 results.append(&mut yt);
             }
-            if let Ok(mut sc) = ytdlp_search("soundcloud", trimmed, limit) {
+            if let Ok(mut sc) = ytdlp_search(&ytdlp_path, "soundcloud", trimmed, limit) {
                 results.append(&mut sc);
             }
             if let Ok(mut bc) = search_bandcamp(trimmed, limit) {
@@ -55,24 +125,32 @@ pub fn search_remote(query: &str, platform: &str, limit: usize) -> Result<Vec<Tr
     Ok(results)
 }
 
-fn ytdlp_search(platform: &str, query: &str, limit: usize) -> Result<Vec<Track>, String> {
+fn ytdlp_search(
+    ytdlp_path: &Path,
+    platform: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<Track>, String> {
     let expr = match platform {
         "youtube" => format!("ytsearch{limit}:{query}"),
         "soundcloud" => format!("scsearch{limit}:{query}"),
         _ => return Ok(Vec::new()),
     };
 
-    let stdout = run_ytdlp(&[
-        "--flat-playlist",
-        "--dump-json",
-        "--no-warnings",
-        "--skip-download",
-        &expr,
-    ])?;
+    let stdout = run_ytdlp(
+        ytdlp_path,
+        &[
+            "--flat-playlist",
+            "--dump-json",
+            "--no-warnings",
+            "--skip-download",
+            &expr,
+        ],
+    )?;
     Ok(parse_ytdlp_lines(&stdout, platform))
 }
 
-pub fn resolve_url(url: &str) -> Result<Vec<Track>, String> {
+pub fn resolve_url(url: &str, ytdlp_path: &Path) -> Result<Vec<Track>, String> {
     let lower = url.to_ascii_lowercase();
     let platform = if lower.contains("youtube.com") || lower.contains("youtu.be") {
         "youtube"
@@ -84,17 +162,25 @@ pub fn resolve_url(url: &str) -> Result<Vec<Track>, String> {
         return Err("URL must be from YouTube, SoundCloud, or Bandcamp".into());
     };
 
-    let stdout = run_ytdlp(&[
-        "--flat-playlist",
-        "--dump-json",
-        "--no-warnings",
-        "--skip-download",
-        url,
-    ])?;
+    let stdout = run_ytdlp(
+        ytdlp_path,
+        &[
+            "--flat-playlist",
+            "--dump-json",
+            "--no-warnings",
+            "--skip-download",
+            url,
+        ],
+    )?;
     Ok(parse_ytdlp_lines(&stdout, platform))
 }
 
-pub fn download_to_cache(source_url: &str, cache_dir: &Path) -> Result<PathBuf, String> {
+pub fn download_to_cache(
+    source_url: &str,
+    cache_dir: &Path,
+    bin_dir: &Path,
+) -> Result<PathBuf, String> {
+    let ytdlp_path = ensure_ytdlp(bin_dir)?;
     fs::create_dir_all(cache_dir).map_err(|e| format!("Failed to create cache dir: {e}"))?;
 
     let mut hasher = DefaultHasher::new();
@@ -115,15 +201,18 @@ pub fn download_to_cache(source_url: &str, cache_dir: &Path) -> Result<PathBuf, 
         .to_str()
         .ok_or_else(|| "Invalid cache path".to_string())?;
 
-    run_ytdlp(&[
-        "-f",
-        "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[ext=webm]/bestaudio",
-        "--no-playlist",
-        "--no-warnings",
-        "-o",
-        template_str,
-        source_url,
-    ])?;
+    run_ytdlp(
+        &ytdlp_path,
+        &[
+            "-f",
+            "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[ext=webm]/bestaudio",
+            "--no-playlist",
+            "--no-warnings",
+            "-o",
+            template_str,
+            source_url,
+        ],
+    )?;
 
     if let Ok(entries) = fs::read_dir(cache_dir) {
         for entry in entries.flatten() {
@@ -134,7 +223,7 @@ pub fn download_to_cache(source_url: &str, cache_dir: &Path) -> Result<PathBuf, 
         }
     }
 
-    Err("yt-dlp finished but cached audio file was not found".into())
+    Err("Audio engine finished but cached file was not found".into())
 }
 
 pub fn scan_local_folder(root: &Path) -> Vec<Track> {
@@ -186,8 +275,8 @@ fn collect_audio_files(dir: &Path, out: &mut Vec<Track>) {
     }
 }
 
-fn run_ytdlp(args: &[&str]) -> Result<String, String> {
-    let mut cmd = Command::new("yt-dlp");
+fn run_ytdlp(ytdlp_path: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = Command::new(ytdlp_path);
     cmd.args(args);
     #[cfg(target_os = "windows")]
     {
@@ -198,11 +287,11 @@ fn run_ytdlp(args: &[&str]) -> Result<String, String> {
 
     let output = cmd
         .output()
-        .map_err(|e| format!("Failed to run yt-dlp ({e}). Install yt-dlp and make sure it is in your PATH."))?;
+        .map_err(|e| format!("Failed to run audio engine: {e}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("yt-dlp error: {}", stderr.trim()));
+        return Err(format!("Audio engine error: {}", stderr.trim()));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }

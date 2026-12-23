@@ -710,4 +710,19 @@ audio.onended = () => {
   await loadPlaylists();
   await refreshHomeData();
   renderHome();
+
+  // Auto-download self-contained yt-dlp binary on first launch (zero PATH setup)
+  if (invoke) {
+    const setupTimer = setTimeout(() => {
+      showToast("Setting up audio engine (first launch only)...", 0);
+    }, 350);
+    try {
+      const freshlyDownloaded = await callBackend("ensure_audio_engine");
+      clearTimeout(setupTimer);
+      if (freshlyDownloaded) showToast("Audio engine ready — search any song!");
+    } catch (err) {
+      clearTimeout(setupTimer);
+      showToast(`Audio engine setup failed: ${err}`, 5000);
+    }
+  }
 })();
