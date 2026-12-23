@@ -16,6 +16,7 @@ const state = {
   drawerTab: "lyrics",
   lyrics: [],
   activeLyricIdx: -1,
+  focusMode: false,
 };
 
 const audio = document.getElementById("audio");
@@ -26,38 +27,43 @@ const drawerBody = document.getElementById("drawerBody");
 const toastEl = document.getElementById("toast");
 const ambientBg = document.getElementById("ambientBg");
 
-// Web Audio API real-time FFT analyzer for smooth glowing multi-layer wave on top of the timeline
+// Web Audio API real-time FFT analyzer — Pure Smooth Liquid Wave Timeline (NO vertical bars)
 let audioCtx = null;
 let analyser = null;
 let freqData = null;
-const WAVE_POINTS = 28;
-let smoothedWave = new Float32Array(WAVE_POINTS);
+let timeData = null;
+const SPEC_POINTS = 56;
+let smoothedSpec = new Float32Array(SPEC_POINTS);
 let rafId = null;
-let wavePalette = "violet"; // click wave to toggle between "violet" (neon purple/pink) and "mint" (cyan/emerald)
+let wavePalette = "prism"; // double-click wave to toggle "prism" (cyan/violet) or "emerald" (mint/cyan)
 let playRequestId = 0;
 
 const WAVE_THEMES = {
-  violet: {
-    mainStroke: "#e9d5ff",
-    mainGlow: "#a855f7",
-    fillTop: "rgba(168, 85, 247, 0.42)",
-    fillMid: "rgba(236, 72, 153, 0.22)",
-    sub1: "rgba(99, 102, 241, 0.72)",
-    sub2: "rgba(236, 72, 153, 0.65)",
+  prism: {
+    ribbonFillTop: "rgba(56, 189, 248, 0.34)",
+    ribbonFillMid: "rgba(168, 85, 247, 0.26)",
+    ribbonStroke: "rgba(125, 211, 252, 0.90)",
+    ribbonGlow: "#38bdf8",
+    splineStroke: "#f5f3ff",
+    splineGlow: "#c084fc",
+    axisPlayed: "#e0f2fe",
+    axisUnplayed: "rgba(255, 255, 255, 0.24)",
+    playhead: "#ffffff",
+    playheadGlow: "#67e8f9",
   },
-  mint: {
-    mainStroke: "#d1fae5",
-    mainGlow: "#34d399",
-    fillTop: "rgba(52, 211, 153, 0.42)",
-    fillMid: "rgba(34, 211, 238, 0.20)",
-    sub1: "rgba(34, 211, 238, 0.72)",
-    sub2: "rgba(16, 185, 129, 0.68)",
+  emerald: {
+    ribbonFillTop: "rgba(34, 211, 238, 0.32)",
+    ribbonFillMid: "rgba(29, 185, 84, 0.26)",
+    ribbonStroke: "rgba(103, 232, 249, 0.88)",
+    ribbonGlow: "#22d3ee",
+    splineStroke: "#ecfdf5",
+    splineGlow: "#34d399",
+    axisPlayed: "#d1fae5",
+    axisUnplayed: "rgba(255, 255, 255, 0.24)",
+    playhead: "#ffffff",
+    playheadGlow: "#34d399",
   },
 };
-
-document.getElementById("eqCanvas")?.addEventListener("click", () => {
-  wavePalette = wavePalette === "violet" ? "mint" : "violet";
-});
 
 function initAudioVisualizer() {
   if (audioCtx) {
@@ -69,115 +75,209 @@ function initAudioVisualizer() {
   const src = audioCtx.createMediaElementSource(audio);
   analyser = audioCtx.createAnalyser();
   analyser.fftSize = 256;
-  analyser.smoothingTimeConstant = 0.82;
+  analyser.smoothingTimeConstant = 0.80;
   src.connect(analyser);
   analyser.connect(audioCtx.destination);
   freqData = new Uint8Array(analyser.frequencyBinCount);
+  timeData = new Uint8Array(analyser.frequencyBinCount);
 }
 
-function drawSmoothCurve(ctx, pts, baseY, strokeColor, glowColor, lineWidth, fillGrad) {
-  if (pts.length < 2) return;
-  ctx.save();
-  ctx.beginPath();
+function traceSmoothPath(ctx, pts) {
   ctx.moveTo(pts[0].x, pts[0].y);
   for (let i = 0; i < pts.length - 1; i++) {
-    const midX = (pts[i].x + pts[i + 1].x) * 0.5;
-    const midY = (pts[i].y + pts[i + 1].y) * 0.5;
-    ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
+    const mx = (pts[i].x + pts[i + 1].x) * 0.5;
+    const my = (pts[i].y + pts[i + 1].y) * 0.5;
+    ctx.quadraticCurveTo(pts[i].x, pts[i].y, mx, my);
   }
   const last = pts[pts.length - 1];
   ctx.lineTo(last.x, last.y);
+}
 
-  if (fillGrad) {
+function drawPureWaveLayers(ctx, w, h, cy, maxHalfH, upperPts, lowerPts, splinePts, theme, dpr, isFocus, played) {
+  ctx.save();
+  ctx.globalAlpha = played ? 1.0 : 0.28;
+
+  // Translucent liquid glass ribbon (mirrored top & bottom, zero vertical bars)
+  const ribbonGrad = ctx.createLinearGradient(0, cy - maxHalfH, 0, cy + maxHalfH);
+  ribbonGrad.addColorStop(0, theme.ribbonFillTop);
+  ribbonGrad.addColorStop(0.5, theme.ribbonFillMid);
+  ribbonGrad.addColorStop(1, theme.ribbonFillTop);
+
+  ctx.beginPath();
+  traceSmoothPath(ctx, upperPts);
+  for (let i = lowerPts.length - 1; i >= 0; i--) {
+    const p = lowerPts[i];
+    if (i > 0) {
+      const prev = lowerPts[i - 1];
+      ctx.quadraticCurveTo(p.x, p.y, (p.x + prev.x) * 0.5, (p.y + prev.y) * 0.5);
+    } else {
+      ctx.lineTo(p.x, p.y);
+    }
+  }
+  ctx.closePath();
+  ctx.fillStyle = ribbonGrad;
+  ctx.fill();
+
+  // Soft neon outer glass contours
+  ctx.strokeStyle = theme.ribbonStroke;
+  ctx.lineWidth = (isFocus ? 1.5 : 1.1) * dpr;
+  if (played) {
+    ctx.shadowColor = theme.ribbonGlow;
+    ctx.shadowBlur = (isFocus ? 12 : 7) * dpr;
+  }
+  ctx.beginPath();
+  traceSmoothPath(ctx, upperPts);
+  ctx.stroke();
+
+  ctx.beginPath();
+  traceSmoothPath(ctx, lowerPts);
+  ctx.stroke();
+
+  // Crisp glowing foreground waveform spline
+  ctx.beginPath();
+  traceSmoothPath(ctx, splinePts);
+  ctx.strokeStyle = theme.splineStroke;
+  ctx.lineWidth = (isFocus ? 2.1 : 1.5) * dpr;
+  if (played) {
+    ctx.shadowColor = theme.splineGlow;
+    ctx.shadowBlur = (isFocus ? 14 : 8) * dpr;
+  }
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+function renderWaveTimeline(canvas, now, isFocus) {
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = Math.max(180, canvas.clientWidth || (isFocus ? 860 : 480));
+  const cssH = Math.max(32, canvas.clientHeight || (isFocus ? 68 : 36));
+  const targetW = Math.round(cssW * dpr);
+  const targetH = Math.round(cssH * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const w = canvas.width;
+  const h = canvas.height;
+  const cy = h * 0.5;
+  const maxHalfH = h * 0.42;
+  const theme = WAVE_THEMES[wavePalette] || WAVE_THEMES.prism;
+  const t = now * 0.0035;
+
+  const frac = (Number.isFinite(audio.duration) && audio.duration > 0)
+    ? Math.min(1, Math.max(0, audio.currentTime / audio.duration))
+    : 0;
+  const playX = frac * w;
+
+  // Build smooth wave geometry (with gentle idle curve so timeline is always visible)
+  const upperPts = [];
+  const lowerPts = [];
+  const splinePts = [];
+  for (let i = 0; i < SPEC_POINTS; i++) {
+    const norm = i / (SPEC_POINTS - 1);
+    const x = norm * w;
+    // Smooth edge taper so ends meet the timestamps cleanly
+    const edgeFade = Math.sin(norm * Math.PI);
+    const env = Math.pow(edgeFade, 0.75);
+    const audioAmp = smoothedSpec[i];
+    const idleAmp = 0.06 * env;
+    const amp = Math.max(idleAmp, audioAmp * env);
+
+    const breathe = 0.80 + 0.20 * Math.sin(norm * 16 + t);
+    const yOff = amp * maxHalfH * breathe;
+    upperPts.push({ x, y: cy - yOff });
+    lowerPts.push({ x, y: cy + yOff * 0.88 });
+
+    const td = (timeData && !audio.paused)
+      ? ((timeData[Math.floor(norm * (timeData.length - 1))] - 128) / 128)
+      : 0;
+    const waveY = cy + (td * 0.65 + Math.sin(norm * 18 - t * 1.2) * amp * 0.78) * maxHalfH * env;
+    splinePts.push({ x, y: waveY });
+  }
+
+  // Subtle unplayed center baseline
+  ctx.save();
+  ctx.strokeStyle = theme.axisUnplayed;
+  ctx.lineWidth = 1.2 * dpr;
+  ctx.beginPath();
+  ctx.moveTo(0, cy);
+  ctx.lineTo(w, cy);
+  ctx.stroke();
+  ctx.restore();
+
+  // Pass 1: Unplayed wave (right of playhead, softly dimmed)
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(playX, 0, w - playX, h);
+  ctx.clip();
+  drawPureWaveLayers(ctx, w, h, cy, maxHalfH, upperPts, lowerPts, splinePts, theme, dpr, isFocus, false);
+  ctx.restore();
+
+  // Pass 2: Played wave (left of playhead, vibrant neon glow)
+  if (playX > 0.5) {
     ctx.save();
-    ctx.lineTo(last.x, baseY);
-    ctx.lineTo(pts[0].x, baseY);
-    ctx.closePath();
-    ctx.fillStyle = fillGrad;
-    ctx.fill();
+    ctx.beginPath();
+    ctx.rect(0, 0, playX, h);
+    ctx.clip();
+
+    // Glowing played center line
+    ctx.strokeStyle = theme.axisPlayed;
+    ctx.lineWidth = 1.6 * dpr;
+    ctx.shadowColor = theme.ribbonGlow;
+    ctx.shadowBlur = 8 * dpr;
+    ctx.beginPath();
+    ctx.moveTo(0, cy);
+    ctx.lineTo(playX, cy);
+    ctx.stroke();
+
+    drawPureWaveLayers(ctx, w, h, cy, maxHalfH, upperPts, lowerPts, splinePts, theme, dpr, isFocus, true);
     ctx.restore();
   }
 
-  ctx.strokeStyle = strokeColor;
-  ctx.lineWidth = lineWidth;
-  ctx.shadowColor = glowColor;
-  ctx.shadowBlur = lineWidth * 4.5;
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-  ctx.stroke();
+  // Playhead orb sitting cleanly on the wave timeline
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(Math.max(4 * dpr, Math.min(w - 4 * dpr, playX)), cy, (isFocus ? 4.5 : 3.6) * dpr, 0, Math.PI * 2);
+  ctx.fillStyle = theme.playhead;
+  ctx.shadowColor = theme.playheadGlow;
+  ctx.shadowBlur = 12 * dpr;
+  ctx.fill();
   ctx.restore();
 }
 
 function startVisualizerLoop() {
   if (rafId) return;
-  const canvas = document.getElementById("eqCanvas");
-  const ctx = canvas.getContext("2d");
+  const barCanvas = document.getElementById("eqCanvas");
+  const focusCanvas = document.getElementById("focusWaveCanvas");
 
   function frame(now) {
-    const dpr = window.devicePixelRatio || 1;
-    const cssW = Math.max(180, canvas.clientWidth || 480);
-    const cssH = Math.max(36, canvas.clientHeight || 44);
-    const targetW = Math.round(cssW * dpr);
-    const targetH = Math.round(cssH * dpr);
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
-    }
-
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const w = canvas.width;
-    const h = canvas.height;
-    const baseY = h - 2 * dpr;
-    const maxAmp = h - 7 * dpr;
-
     if (analyser && !audio.paused) {
       analyser.getByteFrequencyData(freqData);
+      analyser.getByteTimeDomainData(timeData);
     }
 
     let anyActive = false;
-    for (let i = 0; i < WAVE_POINTS; i++) {
-      // Taper edges smoothly to zero like a mountain envelope (matching reference wave look)
-      const norm = i / (WAVE_POINTS - 1);
-      const envelope = Math.pow(Math.sin(norm * Math.PI), 1.35);
-      // Mirror frequency energy slightly around center for balanced twin-peak silhouette
+    for (let i = 0; i < SPEC_POINTS; i++) {
+      const norm = i / (SPEC_POINTS - 1);
       const distCenter = Math.abs(norm - 0.5) * 2;
-      const binIdx = Math.min(freqData ? freqData.length - 1 : 0, Math.floor(2 + distCenter * 34));
+      const binIdx = Math.min(freqData ? freqData.length - 1 : 0, Math.floor(1 + Math.pow(distCenter, 1.25) * 38));
       const raw = analyser && !audio.paused ? (freqData[binIdx] / 255) : 0;
-      const target = raw * envelope;
-      smoothedWave[i] = target > smoothedWave[i]
-        ? smoothedWave[i] * 0.45 + target * 0.55
-        : smoothedWave[i] * 0.84 + target * 0.16;
-      if (smoothedWave[i] > 0.008) anyActive = true;
+      const target = Math.pow(raw, 1.1);
+      smoothedSpec[i] = target > smoothedSpec[i]
+        ? smoothedSpec[i] * 0.38 + target * 0.62
+        : smoothedSpec[i] * 0.82 + target * 0.18;
+      if (smoothedSpec[i] > 0.008) anyActive = true;
     }
 
-    const theme = WAVE_THEMES[wavePalette] || WAVE_THEMES.violet;
-    const t = now * 0.003;
-
-    // Build main wave + 2 softer harmonic background waves
-    const mainPts = [];
-    const subPts1 = [];
-    const subPts2 = [];
-    for (let i = 0; i < WAVE_POINTS; i++) {
-      const norm = i / (WAVE_POINTS - 1);
-      const x = norm * w;
-      const env = Math.pow(Math.sin(norm * Math.PI), 1.35);
-      const amp = smoothedWave[i];
-      mainPts.push({ x, y: baseY - amp * maxAmp });
-
-      const ripple1 = 0.62 + 0.38 * Math.sin(norm * 14 + t);
-      const ripple2 = 0.58 + 0.42 * Math.cos(norm * 18 - t * 1.25);
-      subPts1.push({ x, y: baseY - amp * maxAmp * 0.62 * ripple1 * env });
-      subPts2.push({ x, y: baseY - amp * maxAmp * 0.50 * ripple2 * env });
+    if (state.focusMode) {
+      renderWaveTimeline(focusCanvas, now, true);
+    } else {
+      renderWaveTimeline(barCanvas, now, false);
     }
-
-    const fillGrad = ctx.createLinearGradient(0, 0, 0, baseY);
-    fillGrad.addColorStop(0, theme.fillTop);
-    fillGrad.addColorStop(0.55, theme.fillMid);
-    fillGrad.addColorStop(1, "rgba(0, 0, 0, 0)");
-
-    drawSmoothCurve(ctx, subPts2, baseY, theme.sub2, theme.sub2, 1.2 * dpr, null);
-    drawSmoothCurve(ctx, subPts1, baseY, theme.sub1, theme.sub1, 1.4 * dpr, null);
-    drawSmoothCurve(ctx, mainPts, baseY, theme.mainStroke, theme.mainGlow, 2.2 * dpr, fillGrad);
 
     if (!audio.paused || anyActive) {
       rafId = requestAnimationFrame(frame);
@@ -187,6 +287,15 @@ function startVisualizerLoop() {
   }
 
   rafId = requestAnimationFrame(frame);
+}
+
+function redrawStaticTimeline() {
+  const now = performance.now();
+  if (state.focusMode) {
+    renderWaveTimeline(document.getElementById("focusWaveCanvas"), now, true);
+  } else {
+    renderWaveTimeline(document.getElementById("eqCanvas"), now, false);
+  }
 }
 
 function fmtTime(sec) {
@@ -293,17 +402,33 @@ function updateNowPlayingUI(track) {
     fallback.classList.remove("hidden");
     ambientBg.style.backgroundImage = "";
   }
+
+  document.getElementById("focusTitle").textContent = track.title;
+  document.getElementById("focusArtist").textContent = track.artist;
+  const fCover = document.getElementById("focusCover");
+  const fFallback = document.getElementById("focusCoverFallback");
+  if (track.thumbnail_url) {
+    fCover.src = track.thumbnail_url;
+    fCover.classList.remove("hidden");
+    fFallback.classList.add("hidden");
+  } else {
+    fCover.classList.add("hidden");
+    fFallback.classList.remove("hidden");
+  }
 }
 
 function updatePlayButtons(isPlaying) {
   document.getElementById("playIcon").classList.toggle("hidden", isPlaying);
   document.getElementById("pauseIcon").classList.toggle("hidden", !isPlaying);
+  document.getElementById("focusPlayIcon")?.classList.toggle("hidden", isPlaying);
+  document.getElementById("focusPauseIcon")?.classList.toggle("hidden", !isPlaying);
 }
 
 async function loadLyrics(track) {
   state.lyrics = [];
   state.activeLyricIdx = -1;
   if (state.drawerOpen && state.drawerTab === "lyrics") renderDrawer();
+  renderFocusLyrics();
   try {
     state.lyrics = await callBackend("get_lyrics", {
       sourceId: track.source_id,
@@ -311,9 +436,35 @@ async function loadLyrics(track) {
       title: track.title,
     });
     if (state.drawerOpen && state.drawerTab === "lyrics") renderDrawer();
+    renderFocusLyrics();
   } catch {
     state.lyrics = [];
+    renderFocusLyrics();
   }
+}
+
+function renderFocusLyrics() {
+  const list = document.getElementById("focusLyricsList");
+  if (!list) return;
+  list.innerHTML = "";
+  if (!state.lyrics.length) {
+    list.innerHTML = `<p class="focus-lyrics-empty">No synced lyrics available for this track.</p>`;
+    return;
+  }
+  state.lyrics.forEach((line, idx) => {
+    const p = document.createElement("p");
+    p.className = "focus-lyric-line";
+    if (idx === state.activeLyricIdx) p.classList.add("active");
+    else if (Math.abs(idx - state.activeLyricIdx) === 1) p.classList.add("near");
+    p.dataset.idx = idx;
+    p.textContent = line.text;
+    if (line.time_secs !== null) {
+      p.onclick = () => {
+        if (Number.isFinite(audio.duration)) audio.currentTime = line.time_secs;
+      };
+    }
+    list.append(p);
+  });
 }
 
 async function loadPlaylists() {
@@ -414,9 +565,15 @@ function renderHome() {
 }
 
 function renderSearch() {
-  contentArea.innerHTML = `<h1 class="section-heading">Search Results</h1>`;
+  const statusTag = state.isSearching
+    ? `<span style="font-size:0.85rem; font-weight:500; color:var(--muted); margin-left:10px;">Searching…</span>`
+    : "";
+  contentArea.innerHTML = `<h1 class="section-heading">Search Results${statusTag}</h1>`;
   if (!state.searchResults.length) {
-    contentArea.innerHTML += `<p style="color:var(--muted);">Type a song, artist, or paste any YouTube / SoundCloud / Bandcamp link above and hit Enter.</p>`;
+    const msg = state.isSearching
+      ? "Looking up tracks..."
+      : "Start typing a song, artist, or paste any YouTube / SoundCloud / Bandcamp link above.";
+    contentArea.innerHTML += `<p style="color:var(--muted);">${msg}</p>`;
     return;
   }
   contentArea.append(buildTrackTable(state.searchResults, null));
@@ -450,6 +607,8 @@ function renderPlaylistView() {
   if (!pl) {
     state.view = "home";
     renderHome();
+  redrawStaticTimeline();
+  window.addEventListener('resize', redrawStaticTimeline);
     return;
   }
   const tracks = state.playlistTracks || [];
@@ -623,6 +782,18 @@ function syncActiveLyric(posSecs) {
         if (isNow) el.scrollIntoView({ behavior: "smooth", block: "center" });
       });
     }
+    const focusList = document.getElementById("focusLyricsList");
+    if (focusList) {
+      focusList.querySelectorAll(".focus-lyric-line").forEach(el => {
+        const idx = Number(el.dataset.idx);
+        const isNow = idx === active;
+        el.classList.toggle("active", isNow);
+        el.classList.toggle("near", !isNow && Math.abs(idx - active) === 1);
+        if (isNow && state.focusMode) {
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      });
+    }
   }
 }
 
@@ -640,27 +811,70 @@ document.querySelectorAll(".nav-btn").forEach(btn => {
   };
 });
 
+let searchDebounceTimer = null;
+let searchRequestId = 0;
+
+async function runLiveSearch(rawQuery) {
+  const q = rawQuery.trim();
+  const myId = ++searchRequestId;
+
+  if (!q) {
+    state.isSearching = false;
+    state.searchResults = [];
+    if (state.view === "search") renderSearch();
+    return;
+  }
+
+  state.view = "search";
+  state.isSearching = true;
+  updateNavHighlight();
+  renderSearch();
+
+  try {
+    const results = await callBackend("search_tracks", { query: q, platform: state.platform });
+    if (myId !== searchRequestId) return; // ignore stale response from earlier keystrokes
+    state.isSearching = false;
+    state.searchResults = results;
+    if (state.view === "search") renderSearch();
+  } catch (err) {
+    if (myId !== searchRequestId) return;
+    state.isSearching = false;
+    if (state.view === "search") renderSearch();
+    showToast(`Search error: ${err}`, 3500);
+  }
+}
+
+const searchInputEl = document.getElementById("searchInput");
+
+searchInputEl.addEventListener("input", () => {
+  clearTimeout(searchDebounceTimer);
+  const q = searchInputEl.value.trim();
+  if (!q) {
+    runLiveSearch("");
+    return;
+  }
+  const isUrl = q.startsWith("http://") || q.startsWith("https://");
+  if (!isUrl && q.length < 2 && state.platform !== "local") return;
+  const delay = state.platform === "local" ? 70 : state.platform === "soundcloud" ? 380 : isUrl ? 120 : 180;
+  searchDebounceTimer = setTimeout(() => runLiveSearch(q), delay);
+});
+
 document.querySelectorAll("#platformPills .chip").forEach(chip => {
   chip.onclick = () => {
     state.platform = chip.dataset.platform;
     document.querySelectorAll("#platformPills .chip").forEach(c => c.classList.toggle("active", c === chip));
+    const q = searchInputEl.value.trim();
+    if (q) {
+      clearTimeout(searchDebounceTimer);
+      runLiveSearch(q);
+    }
   };
 });
 
-document.getElementById("searchForm").onsubmit = async (e) => {
+document.getElementById("searchForm").onsubmit = (e) => {
   e.preventDefault();
-  const q = document.getElementById("searchInput").value.trim();
-  if (!q) return;
-  state.view = "search";
-  updateNavHighlight();
-  showToast(`Searching "${q}"...`, 0);
-  try {
-    state.searchResults = await callBackend("search_tracks", { query: q, platform: state.platform });
-    toastEl.classList.add("hidden");
-    renderSearch();
-  } catch (err) {
-    showToast(`Search error: ${err}`, 4000);
-  }
+  clearTimeout(searchDebounceTimer);
+  runLiveSearch(searchInputEl.value);
 };
 
 document.getElementById("openPlaylistModalBtn").onclick = () => {
@@ -740,35 +954,69 @@ document.querySelectorAll(".drawer-tab").forEach(tab => {
   };
 });
 
-// Scrubbable timeline
-const timelineTrack = document.getElementById("timelineTrack");
-let isScrubbing = false;
+// Wave-as-Timeline scrubbing (works on both normal bar wave & Focus Mode wave)
+let activeScrubCanvas = null;
 
-function seekFromEvent(e) {
-  if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
-  const rect = timelineTrack.getBoundingClientRect();
-  const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+function seekFromWave(canvas, clientX) {
+  if (!canvas || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
+  const rect = canvas.getBoundingClientRect();
+  const frac = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
   audio.currentTime = frac * audio.duration;
+  redrawStaticTimeline();
 }
 
-timelineTrack.addEventListener("mousedown", (e) => {
-  isScrubbing = true;
-  seekFromEvent(e);
+for (const id of ["eqCanvas", "focusWaveCanvas"]) {
+  const c = document.getElementById(id);
+  if (!c) continue;
+  c.addEventListener("mousedown", (e) => {
+    activeScrubCanvas = c;
+    seekFromWave(c, e.clientX);
+  });
+  c.addEventListener("dblclick", () => {
+    wavePalette = wavePalette === "prism" ? "emerald" : "prism";
+    redrawStaticTimeline();
+  });
+}
+window.addEventListener("mousemove", (e) => {
+  if (activeScrubCanvas) seekFromWave(activeScrubCanvas, e.clientX);
 });
-window.addEventListener("mousemove", (e) => { if (isScrubbing) seekFromEvent(e); });
-window.addEventListener("mouseup", () => { isScrubbing = false; });
+window.addEventListener("mouseup", () => { activeScrubCanvas = null; });
 
-document.getElementById("volumeSlider").oninput = (e) => {
-  audio.volume = Number(e.target.value);
-};
+function syncVolume(val) {
+  audio.volume = val;
+  const v1 = document.getElementById("volumeSlider");
+  const v2 = document.getElementById("focusVolumeSlider");
+  if (v1) v1.value = String(val);
+  if (v2) v2.value = String(val);
+}
+
+document.getElementById("volumeSlider").oninput = (e) => syncVolume(Number(e.target.value));
+document.getElementById("focusVolumeSlider")?.addEventListener("input", (e) => syncVolume(Number(e.target.value)));
+
+// Wire Focus Mode floating transport buttons to main buttons
+document.getElementById("focusPlayPauseBtn")?.addEventListener("click", () => document.getElementById("playPauseBtn").click());
+document.getElementById("focusNextBtn")?.addEventListener("click", () => document.getElementById("nextBtn").click());
+document.getElementById("focusPrevBtn")?.addEventListener("click", () => document.getElementById("prevBtn").click());
+document.getElementById("focusShuffleBtn")?.addEventListener("click", () => {
+  document.getElementById("shuffleBtn").click();
+  document.getElementById("focusShuffleBtn").classList.toggle("active", state.shuffle);
+});
+document.getElementById("focusRepeatBtn")?.addEventListener("click", () => {
+  document.getElementById("repeatBtn").click();
+  document.getElementById("focusRepeatBtn").classList.toggle("active", state.repeat);
+});
 
 audio.ontimeupdate = () => {
   if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
-  const pct = (audio.currentTime / audio.duration) * 100;
-  document.getElementById("timelineFill").style.width = `${pct}%`;
-  document.getElementById("timelineThumb").style.left = `${pct}%`;
-  document.getElementById("curTime").textContent = fmtTime(audio.currentTime);
-  document.getElementById("durTime").textContent = fmtTime(audio.duration);
+  const cur = fmtTime(audio.currentTime);
+  const dur = fmtTime(audio.duration);
+  document.getElementById("curTime").textContent = cur;
+  document.getElementById("durTime").textContent = dur;
+  const fc = document.getElementById("focusCurTime");
+  const fd = document.getElementById("focusDurTime");
+  if (fc) fc.textContent = cur;
+  if (fd) fd.textContent = dur;
+  if (audio.paused) redrawStaticTimeline();
   syncActiveLyric(audio.currentTime);
 };
 
@@ -808,3 +1056,83 @@ audio.onended = () => {
     }
   }
 })();
+
+
+// ============================================================
+// FULL-WINDOW FOCUS MODE + EDGE HOVER SLIDE CONTROLLERS
+// ============================================================
+function setFocusMode(enabled) {
+  state.focusMode = enabled;
+  document.body.classList.toggle("focus-mode", enabled);
+  document.getElementById("focusStage")?.setAttribute("aria-hidden", String(!enabled));
+  if (!enabled) {
+    document.body.classList.remove("reveal-left", "reveal-right", "reveal-bottom");
+  } else {
+    renderFocusLyrics();
+    if (!state.drawerOpen) {
+      state.drawerTab = "queue";
+      renderDrawer();
+    }
+    startVisualizerLoop();
+  }
+}
+
+document.getElementById("nowPlayingTrigger")?.addEventListener("click", () => {
+  setFocusMode(!state.focusMode);
+});
+
+document.getElementById("exitFocusBtn")?.addEventListener("click", () => {
+  setFocusMode(false);
+});
+
+
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && state.focusMode) setFocusMode(false);
+});
+
+function bindEdgeReveal(zoneId, panelId, bodyClass) {
+  const zone = document.getElementById(zoneId);
+  const panel = document.getElementById(panelId);
+  if (!zone || !panel) return;
+
+  let hideTimer = null;
+  const show = () => {
+    if (!state.focusMode) return;
+    clearTimeout(hideTimer);
+    if (bodyClass === "reveal-right") {
+      renderDrawer();
+    }
+    document.body.classList.add(bodyClass);
+  };
+  const scheduleHide = () => {
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => {
+      document.body.classList.remove(bodyClass);
+    }, 240);
+  };
+
+  zone.addEventListener("mouseenter", show);
+  zone.addEventListener("mouseleave", scheduleHide);
+  panel.addEventListener("mouseenter", show);
+  panel.addEventListener("mouseleave", scheduleHide);
+}
+
+bindEdgeReveal("leftEdgeZone", "leftSidebar", "reveal-left");
+bindEdgeReveal("rightEdgeZone", "sideDrawer", "reveal-right");
+bindEdgeReveal("bottomEdgeZone", "focusDock", "reveal-bottom");
+
+// Also keep bottom player bar revealed when hovering the wave visualizer itself
+const fWave = document.getElementById("focusWaveCanvas");
+if (fWave) {
+  fWave.addEventListener("mouseenter", () => {
+    if (state.focusMode) document.body.classList.add("reveal-bottom");
+  });
+}
+
+// Selecting any nav item or playlist while in Focus Mode exits back to Library cleanly
+document.querySelectorAll(".nav-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    if (state.focusMode) setFocusMode(false);
+  });
+});

@@ -10,9 +10,76 @@
   <!-- Dynamic ambient album-art glow behind the frosted glass -->
   <div id="ambientBg" class="ambient-bg"></div>
 
+  <!-- Edge hover zones active in Full-Window Focus Mode -->
+  <div id="leftEdgeZone" class="edge-zone edge-left"></div>
+  <div id="rightEdgeZone" class="edge-zone edge-right"></div>
+  <div id="bottomEdgeZone" class="edge-zone edge-bottom"></div>
+
+  <!-- FULL-WINDOW FOCUS STAGE (click Now Playing on bottom-left to enter) -->
+  <section id="focusStage" class="focus-stage" aria-hidden="true">
+    <button id="exitFocusBtn" class="focus-exit-btn" title="Back to Library (Esc)">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m15 18-6-6 6-6"/></svg>
+      <span>Library</span>
+    </button>
+
+    <div class="focus-grid">
+      <!-- Left: Large Album Art + Centered Title & Artist -->
+      <div class="focus-art-col">
+        <div class="focus-cover-frame">
+          <img id="focusCover" class="focus-cover hidden" alt="" />
+          <div id="focusCoverFallback" class="focus-cover-fallback">♫</div>
+        </div>
+        <div id="focusTitle" class="focus-title">Nothing playing</div>
+        <div id="focusArtist" class="focus-artist">Pick a track to start</div>
+      </div>
+
+      <!-- Right: Large Synced Lyrics -->
+      <div class="focus-lyrics-col">
+        <div id="focusLyricsList" class="focus-lyrics-list">
+          <p class="focus-lyrics-empty">No synced lyrics available for this track.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom dock in Focus Mode: Wave IS the scrubbable timeline + floating controls (no duplicate thumbnail) -->
+    <div id="focusDock" class="focus-dock">
+      <div class="wave-timeline-row focus-wave-row">
+        <span id="focusCurTime" class="time-label">0:00</span>
+        <canvas id="focusWaveCanvas" class="wave-canvas focus-wave" width="900" height="68" title="Click or drag wave to seek · Double-click to switch color"></canvas>
+        <span id="focusDurTime" class="time-label">0:00</span>
+      </div>
+
+      <div class="focus-controls-row">
+        <div class="focus-controls-spacer"></div>
+        <div class="focus-transport-center">
+          <button id="focusShuffleBtn" class="icon-btn" title="Shuffle">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>
+          </button>
+          <button id="focusPrevBtn" class="icon-btn" title="Previous">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>
+          </button>
+          <button id="focusPlayPauseBtn" class="play-circle" title="Play / Pause">
+            <svg id="focusPlayIcon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+            <svg id="focusPauseIcon" class="hidden" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>
+          </button>
+          <button id="focusNextBtn" class="icon-btn" title="Next">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+          </button>
+          <button id="focusRepeatBtn" class="icon-btn" title="Repeat">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 1l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 23l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+          </button>
+        </div>
+        <div class="focus-vol-wrap">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+          <input id="focusVolumeSlider" type="range" min="0" max="1" step="0.01" value="0.85" />
+        </div>
+      </div>
+    </div>
+  </section>
+
   <div class="app-shell">
     <!-- LEFT SPOTIFY-STYLE GLASS SIDEBAR -->
-    <aside class="sidebar glass-panel">
+    <aside id="leftSidebar" class="sidebar glass-panel">
       <div class="nav-group">
         <button class="nav-btn active" data-view="home">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M12.5 3.247a1 1 0 0 0-1 0L4 7.577V20h4.5v-6a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v6H20V7.577l-7.5-4.33z"/></svg>
@@ -46,7 +113,7 @@
     </aside>
 
     <!-- MAIN CONTENT PANE -->
-    <main class="main-pane glass-panel">
+    <main id="mainPane" class="main-pane glass-panel">
       <header class="top-bar">
         <form id="searchForm" class="search-pill">
           <svg class="search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
@@ -82,13 +149,14 @@
     </aside>
   </div>
 
-  <!-- SPOTIFY-STYLE BOTTOM GLASS PLAYER BAR -->
-  <footer class="player-bar glass-panel">
-    <!-- Left: Now Playing -->
-    <div class="player-left">
+  <!-- NORMAL MODE BOTTOM GLASS PLAYER BAR (Wave IS the timeline — no separate bar) -->
+  <footer id="playerBar" class="player-bar glass-panel">
+    <!-- Left: Clickable Now Playing (opens Full-Window Focus Mode) -->
+    <div id="nowPlayingTrigger" class="player-left clickable" title="Click to expand Full-Window Now Playing">
       <div id="npCoverWrap" class="np-cover-wrap">
         <img id="npCover" class="np-cover hidden" alt="" />
         <div id="npCoverFallback" class="np-cover-fallback">♫</div>
+        <div class="np-expand-hint">⤢</div>
       </div>
       <div class="np-meta">
         <div id="npTitle" class="np-title">Nothing playing</div>
@@ -97,7 +165,7 @@
       <span id="npBadge" class="badge hidden"></span>
     </div>
 
-    <!-- Center: Transport + Glowing Multi-Layer Wave Visualizer directly ON TOP OF the song timeline -->
+    <!-- Center: Transport cleanly above the Wave Timeline (zero overlap) -->
     <div class="player-center">
       <div class="transport-row">
         <div class="transport-buttons">
@@ -120,17 +188,10 @@
         </div>
       </div>
 
-      <div class="timeline-stage">
-        <!-- Smooth glowing multi-layer neon wave visualizer sitting directly ON TOP of the timeline -->
-        <canvas id="eqCanvas" class="timeline-wave" width="520" height="44" title="Click to switch wave glow color (Mint / Neon Violet)"></canvas>
-        <div class="timeline-row">
-          <span id="curTime" class="time-label">0:00</span>
-          <div id="timelineTrack" class="timeline-track">
-            <div id="timelineFill" class="timeline-fill"></div>
-            <div id="timelineThumb" class="timeline-thumb"></div>
-          </div>
-          <span id="durTime" class="time-label">0:00</span>
-        </div>
+      <div class="wave-timeline-row">
+        <span id="curTime" class="time-label">0:00</span>
+        <canvas id="eqCanvas" class="wave-canvas bar-wave" width="520" height="36" title="Click or drag wave to seek · Double-click to switch color"></canvas>
+        <span id="durTime" class="time-label">0:00</span>
       </div>
     </div>
 

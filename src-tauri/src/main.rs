@@ -8,16 +8,21 @@ mod stream_server;
 
 use db::Db;
 use models::{LyricLine, PlayReadyResponse, Playlist, Track};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use stream_server::StreamRegistry;
 use tauri::{Manager, State};
+
+type SearchCache = Arc<Mutex<HashMap<String, (Instant, Vec<Track>)>>>;
 
 struct AppState {
     db: Mutex<Db>,
     bin_dir: PathBuf,
     audio_port: u16,
     streams: StreamRegistry,
+    search_cache: SearchCache,
 }
 
 #[tauri::command]
@@ -42,12 +47,31 @@ async fn search_tracks(
         let db = state.db.lock().map_err(|_| "DB lock error")?;
         return Ok(db.list_local_tracks(&query));
     }
+
+    let cache_key = format!("{}::{}", platform.to_ascii_lowercase(), query.trim().to_ascii_lowercase());
+    if let Ok(cache) = state.search_cache.lock() {
+        if let Some((expires, cached)) = cache.get(&cache_key) {
+            if *expires > Instant::now() {
+                return Ok(cached.clone());
+            }
+        }
+    }
+
     let bin_dir = state.bin_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let results = tauri::async_runtime::spawn_blocking(move || {
         providers::search_remote(&query, &platform, 8, &bin_dir)
     })
     .await
-    .map_err(|e| format!("Search task error: {e}"))?
+    .map_err(|e| format!("Search task error: {e}"))??;
+
+    if let Ok(mut cache) = state.search_cache.lock() {
+        if cache.len() > 80 {
+            cache.clear();
+        }
+        cache.insert(cache_key, (Instant::now() + Duration::from_secs(300), results.clone()));
+    }
+
+    Ok(results)
 }
 
 /// Non-blocking instant playback prep:
@@ -237,6 +261,7 @@ fn main() {
                 bin_dir,
                 audio_port,
                 streams,
+                search_cache: Arc::new(Mutex::new(HashMap::new())),
             });
 
             if let Some(window) = app.get_webview_window("main") {
