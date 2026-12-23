@@ -26,12 +26,38 @@ const drawerBody = document.getElementById("drawerBody");
 const toastEl = document.getElementById("toast");
 const ambientBg = document.getElementById("ambientBg");
 
-// Web Audio API real-time FFT analyzer for slim EQ bars above the right side of the timeline
+// Web Audio API real-time FFT analyzer for smooth glowing multi-layer wave on top of the timeline
 let audioCtx = null;
 let analyser = null;
 let freqData = null;
-let smoothedBars = new Float32Array(22);
+const WAVE_POINTS = 28;
+let smoothedWave = new Float32Array(WAVE_POINTS);
 let rafId = null;
+let wavePalette = "violet"; // click wave to toggle between "violet" (neon purple/pink) and "mint" (cyan/emerald)
+let playRequestId = 0;
+
+const WAVE_THEMES = {
+  violet: {
+    mainStroke: "#e9d5ff",
+    mainGlow: "#a855f7",
+    fillTop: "rgba(168, 85, 247, 0.42)",
+    fillMid: "rgba(236, 72, 153, 0.22)",
+    sub1: "rgba(99, 102, 241, 0.72)",
+    sub2: "rgba(236, 72, 153, 0.65)",
+  },
+  mint: {
+    mainStroke: "#d1fae5",
+    mainGlow: "#34d399",
+    fillTop: "rgba(52, 211, 153, 0.42)",
+    fillMid: "rgba(34, 211, 238, 0.20)",
+    sub1: "rgba(34, 211, 238, 0.72)",
+    sub2: "rgba(16, 185, 129, 0.68)",
+  },
+};
+
+document.getElementById("eqCanvas")?.addEventListener("click", () => {
+  wavePalette = wavePalette === "violet" ? "mint" : "violet";
+});
 
 function initAudioVisualizer() {
   if (audioCtx) {
@@ -43,52 +69,115 @@ function initAudioVisualizer() {
   const src = audioCtx.createMediaElementSource(audio);
   analyser = audioCtx.createAnalyser();
   analyser.fftSize = 256;
-  analyser.smoothingTimeConstant = 0.78;
+  analyser.smoothingTimeConstant = 0.82;
   src.connect(analyser);
   analyser.connect(audioCtx.destination);
   freqData = new Uint8Array(analyser.frequencyBinCount);
+}
+
+function drawSmoothCurve(ctx, pts, baseY, strokeColor, glowColor, lineWidth, fillGrad) {
+  if (pts.length < 2) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 0; i < pts.length - 1; i++) {
+    const midX = (pts[i].x + pts[i + 1].x) * 0.5;
+    const midY = (pts[i].y + pts[i + 1].y) * 0.5;
+    ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
+  }
+  const last = pts[pts.length - 1];
+  ctx.lineTo(last.x, last.y);
+
+  if (fillGrad) {
+    ctx.save();
+    ctx.lineTo(last.x, baseY);
+    ctx.lineTo(pts[0].x, baseY);
+    ctx.closePath();
+    ctx.fillStyle = fillGrad;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  ctx.strokeStyle = strokeColor;
+  ctx.lineWidth = lineWidth;
+  ctx.shadowColor = glowColor;
+  ctx.shadowBlur = lineWidth * 4.5;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.stroke();
+  ctx.restore();
 }
 
 function startVisualizerLoop() {
   if (rafId) return;
   const canvas = document.getElementById("eqCanvas");
   const ctx = canvas.getContext("2d");
-  const dpr = window.devicePixelRatio || 1;
-  if (canvas.width !== Math.round(150 * dpr)) {
-    canvas.width = Math.round(150 * dpr);
-    canvas.height = Math.round(26 * dpr);
-  }
 
-  function frame() {
+  function frame(now) {
+    const dpr = window.devicePixelRatio || 1;
+    const cssW = Math.max(180, canvas.clientWidth || 480);
+    const cssH = Math.max(36, canvas.clientHeight || 44);
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const numBars = smoothedBars.length;
     const w = canvas.width;
     const h = canvas.height;
-    const gap = 2.5 * dpr;
-    const barW = (w - gap * (numBars - 1)) / numBars;
+    const baseY = h - 2 * dpr;
+    const maxAmp = h - 7 * dpr;
 
     if (analyser && !audio.paused) {
       analyser.getByteFrequencyData(freqData);
     }
 
     let anyActive = false;
-    for (let i = 0; i < numBars; i++) {
-      // Log-like bin sampling across bass, mids, highs
-      const binIdx = Math.min(freqData ? freqData.length - 1 : 0, Math.floor(1 + Math.pow(i / numBars, 1.45) * 44));
-      const target = analyser && !audio.paused ? (freqData[binIdx] / 255) : 0;
-      smoothedBars[i] = target > smoothedBars[i]
-        ? smoothedBars[i] * 0.42 + target * 0.58
-        : smoothedBars[i] * 0.82 + target * 0.18;
-      if (smoothedBars[i] > 0.01) anyActive = true;
-
-      const barH = Math.max(2 * dpr, smoothedBars[i] * h);
-      const x = i * (barW + gap);
-      const y = h - barH;
-      const alpha = 0.45 + smoothedBars[i] * 0.55;
-      ctx.fillStyle = `rgba(30, 215, 96, ${alpha.toFixed(2)})`;
-      roundRect(ctx, x, y, barW, barH, 1.8 * dpr);
-      ctx.fill();
+    for (let i = 0; i < WAVE_POINTS; i++) {
+      // Taper edges smoothly to zero like a mountain envelope (matching reference wave look)
+      const norm = i / (WAVE_POINTS - 1);
+      const envelope = Math.pow(Math.sin(norm * Math.PI), 1.35);
+      // Mirror frequency energy slightly around center for balanced twin-peak silhouette
+      const distCenter = Math.abs(norm - 0.5) * 2;
+      const binIdx = Math.min(freqData ? freqData.length - 1 : 0, Math.floor(2 + distCenter * 34));
+      const raw = analyser && !audio.paused ? (freqData[binIdx] / 255) : 0;
+      const target = raw * envelope;
+      smoothedWave[i] = target > smoothedWave[i]
+        ? smoothedWave[i] * 0.45 + target * 0.55
+        : smoothedWave[i] * 0.84 + target * 0.16;
+      if (smoothedWave[i] > 0.008) anyActive = true;
     }
+
+    const theme = WAVE_THEMES[wavePalette] || WAVE_THEMES.violet;
+    const t = now * 0.003;
+
+    // Build main wave + 2 softer harmonic background waves
+    const mainPts = [];
+    const subPts1 = [];
+    const subPts2 = [];
+    for (let i = 0; i < WAVE_POINTS; i++) {
+      const norm = i / (WAVE_POINTS - 1);
+      const x = norm * w;
+      const env = Math.pow(Math.sin(norm * Math.PI), 1.35);
+      const amp = smoothedWave[i];
+      mainPts.push({ x, y: baseY - amp * maxAmp });
+
+      const ripple1 = 0.62 + 0.38 * Math.sin(norm * 14 + t);
+      const ripple2 = 0.58 + 0.42 * Math.cos(norm * 18 - t * 1.25);
+      subPts1.push({ x, y: baseY - amp * maxAmp * 0.62 * ripple1 * env });
+      subPts2.push({ x, y: baseY - amp * maxAmp * 0.50 * ripple2 * env });
+    }
+
+    const fillGrad = ctx.createLinearGradient(0, 0, 0, baseY);
+    fillGrad.addColorStop(0, theme.fillTop);
+    fillGrad.addColorStop(0.55, theme.fillMid);
+    fillGrad.addColorStop(1, "rgba(0, 0, 0, 0)");
+
+    drawSmoothCurve(ctx, subPts2, baseY, theme.sub2, theme.sub2, 1.2 * dpr, null);
+    drawSmoothCurve(ctx, subPts1, baseY, theme.sub1, theme.sub1, 1.4 * dpr, null);
+    drawSmoothCurve(ctx, mainPts, baseY, theme.mainStroke, theme.mainGlow, 2.2 * dpr, fillGrad);
 
     if (!audio.paused || anyActive) {
       rafId = requestAnimationFrame(frame);
@@ -98,18 +187,6 @@ function startVisualizerLoop() {
   }
 
   rafId = requestAnimationFrame(frame);
-}
-
-function roundRect(ctx, x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.lineTo(x + w - r, y);
-  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-  ctx.lineTo(x + w, y + h);
-  ctx.lineTo(x, y + h);
-  ctx.lineTo(x, y + r);
-  ctx.quadraticCurveTo(x, y, x + r, y);
-  ctx.closePath();
 }
 
 function fmtTime(sec) {
@@ -170,15 +247,19 @@ async function startCurrentTrack() {
   const track = state.queue[state.currentIndex];
   if (!track) return;
 
+  const myReq = ++playRequestId;
+  audio.pause();
   updateNowPlayingUI(track);
-  showToast(`Loading "${track.title}"...`, 0);
+  showToast(`Streaming "${track.title}"...`, 0);
   loadLyrics(track);
 
   try {
     const ready = await callBackend("prepare_track", { track });
+    if (myReq !== playRequestId) return; // user switched to another track already
     initAudioVisualizer();
     audio.src = ready.stream_url;
     await audio.play();
+    if (myReq !== playRequestId) return;
     toastEl.classList.add("hidden");
     updatePlayButtons(true);
     startVisualizerLoop();
@@ -186,6 +267,7 @@ async function startCurrentTrack() {
     if (state.drawerOpen && state.drawerTab === "queue") renderDrawer();
     renderMainView();
   } catch (err) {
+    if (myReq !== playRequestId) return;
     showToast(`Playback failed: ${err}`, 4500);
     updatePlayButtons(false);
   }

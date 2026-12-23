@@ -97,7 +97,7 @@
       <span id="npBadge" class="badge hidden"></span>
     </div>
 
-    <!-- Center: Transport + Visualizer directly ABOVE the right side of the timeline -->
+    <!-- Center: Transport + Glowing Multi-Layer Wave Visualizer directly ON TOP OF the song timeline -->
     <div class="player-center">
       <div class="transport-row">
         <div class="transport-buttons">
@@ -118,25 +118,27 @@
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 1l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 23l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
           </button>
         </div>
-
-        <!-- Non-circle slim vertical EQ visualizer anchored right ABOVE the right side of the timeline -->
-        <canvas id="eqCanvas" class="timeline-eq" width="180" height="28"></canvas>
       </div>
 
-      <div class="timeline-row">
-        <span id="curTime" class="time-label">0:00</span>
-        <div id="timelineTrack" class="timeline-track">
-          <div id="timelineFill" class="timeline-fill"></div>
-          <div id="timelineThumb" class="timeline-thumb"></div>
+      <div class="timeline-stage">
+        <!-- Smooth glowing multi-layer neon wave visualizer sitting directly ON TOP of the timeline -->
+        <canvas id="eqCanvas" class="timeline-wave" width="520" height="44" title="Click to switch wave glow color (Mint / Neon Violet)"></canvas>
+        <div class="timeline-row">
+          <span id="curTime" class="time-label">0:00</span>
+          <div id="timelineTrack" class="timeline-track">
+            <div id="timelineFill" class="timeline-fill"></div>
+            <div id="timelineThumb" class="timeline-thumb"></div>
+          </div>
+          <span id="durTime" class="time-label">0:00</span>
         </div>
-        <span id="durTime" class="time-label">0:00</span>
       </div>
     </div>
 
-    <!-- Right: Lyrics, Queue, Volume -->
+    <!-- Right: Clearly Labeled Lyrics, Queue, Volume -->
     <div class="player-right">
-      <button id="lyricsToggleBtn" class="icon-btn" title="Synced Lyrics">
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v4M8 23h8"/></svg>
+      <button id="lyricsToggleBtn" class="pill-toggle" title="Open Synced Lyrics">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v4M8 23h8"/></svg>
+        <span>Lyrics</span>
       </button>
       <button id="queueToggleBtn" class="icon-btn" title="Queue">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h12M3 18h12M19 14v6M16 17h6"/></svg>

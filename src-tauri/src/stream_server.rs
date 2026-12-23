@@ -1,12 +1,59 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
+#[derive(Debug, Clone)]
+pub struct UpstreamEntry {
+    pub stream_url: String,
+    pub content_type: Option<String>,
+    pub http_headers: HashMap<String, String>,
+    pub expires_at: Instant,
+}
+
+pub type StreamRegistry = Arc<Mutex<HashMap<String, UpstreamEntry>>>;
+
+pub fn new_stream_registry() -> StreamRegistry {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
+pub fn put_upstream(
+    registry: &StreamRegistry,
+    source_id: &str,
+    stream_url: String,
+    content_type: Option<String>,
+    http_headers: HashMap<String, String>,
+) {
+    if let Ok(mut map) = registry.lock() {
+        map.insert(
+            source_id.to_string(),
+            UpstreamEntry {
+                stream_url,
+                content_type,
+                http_headers,
+                expires_at: Instant::now() + Duration::from_secs(45 * 60),
+            },
+        );
+    }
+}
+
+pub fn get_upstream(registry: &StreamRegistry, source_id: &str) -> Option<UpstreamEntry> {
+    let map = registry.lock().ok()?;
+    let entry = map.get(source_id)?;
+    if entry.expires_at > Instant::now() {
+        Some(entry.clone())
+    } else {
+        None
+    }
+}
+
 /// Starts a tiny localhost Range-aware HTTP server with CORS enabled
-/// so Web Audio API AnalyserNode can run real-time FFT on local & cached tracks.
-pub fn start_audio_server() -> u16 {
+/// for BOTH instant remote stream proxying and local file streaming.
+pub fn start_audio_server(registry: StreamRegistry) -> u16 {
     let server = Server::http("127.0.0.1:0").expect("Failed to bind local audio server");
     let port = server
         .server_addr()
@@ -16,14 +63,15 @@ pub fn start_audio_server() -> u16 {
 
     thread::spawn(move || {
         for request in server.incoming_requests() {
-            thread::spawn(move || handle_request(request));
+            let reg = registry.clone();
+            thread::spawn(move || handle_request(request, reg));
         }
     });
 
     port
 }
 
-fn handle_request(request: tiny_http::Request) {
+fn handle_request(request: tiny_http::Request, registry: StreamRegistry) {
     let cors = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap();
 
     if request.method() == &Method::Options {
@@ -33,17 +81,101 @@ fn handle_request(request: tiny_http::Request) {
     }
 
     let url = request.url().to_string();
-    let Some(query) = url.split_once("?path=").map(|(_, q)| q) else {
-        let _ = request.respond(Response::from_string("Missing path").with_status_code(400).with_header(cors));
+    if let Some(encoded_id) = url.split_once("/proxy?id=").map(|(_, q)| q) {
+        let Ok(source_id) = urlencoding::decode(encoded_id) else {
+            let _ = request.respond(Response::from_string("Bad id").with_status_code(400).with_header(cors));
+            return;
+        };
+        handle_proxy(request, &registry, source_id.as_ref(), cors);
+        return;
+    }
+
+    if let Some(encoded_path) = url.split_once("/stream?path=").map(|(_, q)| q) {
+        let Ok(decoded_path) = urlencoding::decode(encoded_path) else {
+            let _ = request.respond(Response::from_string("Bad path").with_status_code(400).with_header(cors));
+            return;
+        };
+        handle_local_file(request, Path::new(decoded_path.as_ref()), cors);
+        return;
+    }
+
+    let _ = request.respond(Response::from_string("Not found").with_status_code(404).with_header(cors));
+}
+
+fn handle_proxy(
+    request: tiny_http::Request,
+    registry: &StreamRegistry,
+    source_id: &str,
+    cors: Header,
+) {
+    let Some(entry) = get_upstream(registry, source_id) else {
+        let _ = request.respond(
+            Response::from_string("Stream expired or not prepared")
+                .with_status_code(404)
+                .with_header(cors),
+        );
         return;
     };
 
-    let Ok(decoded_path) = urlencoding::decode(query) else {
-        let _ = request.respond(Response::from_string("Bad path encoding").with_status_code(400).with_header(cors));
-        return;
+    let range_header = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Range"))
+        .map(|h| h.value.as_str().to_string());
+
+    let mut req = ureq::get(&entry.stream_url);
+    for (k, v) in &entry.http_headers {
+        let lower = k.to_ascii_lowercase();
+        if lower == "range" || lower == "host" || lower == "accept-encoding" {
+            continue;
+        }
+        req = req.set(k, v);
+    }
+    if let Some(range) = range_header {
+        req = req.set("Range", &range);
+    }
+
+    let upstream_resp = match req.call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, _)) => {
+            let _ = request.respond(Response::empty(StatusCode(code)).with_header(cors));
+            return;
+        }
+        Err(_) => {
+            let _ = request.respond(Response::empty(StatusCode(502)).with_header(cors));
+            return;
+        }
     };
 
-    let path = Path::new(decoded_path.as_ref());
+    let status = upstream_resp.status();
+    let content_len = upstream_resp
+        .header("Content-Length")
+        .and_then(|s| s.parse::<usize>().ok());
+
+    let mut headers = vec![cors];
+    let ct = upstream_resp
+        .header("Content-Type")
+        .map(|s| s.to_string())
+        .or(entry.content_type)
+        .unwrap_or_else(|| "audio/mp4".to_string());
+    if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()) {
+        headers.push(h);
+    }
+    if let Some(cr) = upstream_resp.header("Content-Range") {
+        if let Ok(h) = Header::from_bytes(&b"Content-Range"[..], cr.as_bytes()) {
+            headers.push(h);
+        }
+    }
+    if let Ok(h) = Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]) {
+        headers.push(h);
+    }
+
+    let reader = upstream_resp.into_reader();
+    let resp = Response::new(StatusCode(status), headers, reader, content_len, None);
+    let _ = request.respond(resp);
+}
+
+fn handle_local_file(request: tiny_http::Request, path: &Path, cors: Header) {
     let Ok(mut file) = File::open(path) else {
         let _ = request.respond(Response::from_string("File not found").with_status_code(404).with_header(cors));
         return;

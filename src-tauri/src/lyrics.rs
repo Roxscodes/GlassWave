@@ -10,12 +10,19 @@ struct LrcLibResponse {
 }
 
 pub fn fetch_lyrics(artist: &str, title: &str) -> Option<String> {
-    let clean_title = clean_song_title(title);
+    let clean = clean_song_title(title);
+
+    // Handle YouTube titles formatted as "Artist - Song Name"
+    let (resolved_artist, resolved_title) = if let Some((a, t)) = clean.split_once(" - ") {
+        (a.trim().to_string(), t.trim().to_string())
+    } else {
+        (artist.trim().to_string(), clean.clone())
+    };
 
     let get_url = format!(
         "https://lrclib.net/api/get?artist_name={}&track_name={}",
-        urlencoding::encode(artist.trim()),
-        urlencoding::encode(&clean_title)
+        urlencoding::encode(&resolved_artist),
+        urlencoding::encode(&resolved_title)
     );
     if let Ok(resp) = ureq::get(&get_url)
         .set("User-Agent", "GlassWave/0.1 (personal desktop player)")
@@ -30,11 +37,7 @@ pub fn fetch_lyrics(artist: &str, title: &str) -> Option<String> {
         }
     }
 
-    let query = if clean_title.contains(" - ") {
-        clean_title
-    } else {
-        format!("{artist} {clean_title}")
-    };
+    let query = format!("{resolved_artist} {resolved_title}");
     let search_url = format!(
         "https://lrclib.net/api/search?q={}",
         urlencoding::encode(query.trim())
@@ -44,10 +47,17 @@ pub fn fetch_lyrics(artist: &str, title: &str) -> Option<String> {
         .call()
         .ok()?;
     let items = resp.into_json::<Vec<LrcLibResponse>>().ok()?;
-    for item in items {
-        if let Some(synced) = item.synced_lyrics {
+    for item in &items {
+        if let Some(synced) = &item.synced_lyrics {
             if !synced.trim().is_empty() {
-                return Some(synced);
+                return Some(synced.clone());
+            }
+        }
+    }
+    for item in &items {
+        if let Some(plain) = &item.plain_lyrics {
+            if !plain.trim().is_empty() {
+                return Some(plain.clone());
             }
         }
     }
@@ -102,6 +112,7 @@ fn clean_song_title(title: &str) -> String {
         "[Lyrics]",
         "(HD)",
         "(4K)",
+        "| Official Video",
     ] {
         out = out.replace(noise, "");
         out = out.replace(&noise.to_ascii_lowercase(), "");

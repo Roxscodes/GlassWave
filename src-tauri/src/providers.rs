@@ -1,11 +1,11 @@
 use crate::models::Track;
 use serde::Deserialize;
-use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
 
 #[derive(Debug, Deserialize)]
 struct YtDlpEntry {
@@ -17,13 +17,21 @@ struct YtDlpEntry {
     duration: Option<f64>,
     webpage_url: Option<String>,
     url: Option<String>,
+    ext: Option<String>,
     thumbnail: Option<String>,
     thumbnails: Option<Vec<YtDlpThumb>>,
+    http_headers: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct YtDlpThumb {
     url: String,
+}
+
+pub struct ResolvedAudio {
+    pub stream_url: String,
+    pub content_type: Option<String>,
+    pub http_headers: HashMap<String, String>,
 }
 
 pub fn ytdlp_filename() -> &'static str {
@@ -44,8 +52,6 @@ fn ytdlp_download_url() -> &'static str {
     }
 }
 
-/// Ensures a self-contained yt-dlp binary exists in `bin_dir`.
-/// Automatically downloads the official binary on first launch — zero PATH setup required.
 pub fn ensure_ytdlp(bin_dir: &Path) -> Result<PathBuf, String> {
     let target = bin_dir.join(ytdlp_filename());
     if target.exists() {
@@ -88,6 +94,7 @@ pub fn ensure_ytdlp(bin_dir: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+/// Searches YouTube, SoundCloud, and Bandcamp in parallel when platform == "all".
 pub fn search_remote(
     query: &str,
     platform: &str,
@@ -105,24 +112,77 @@ pub fn search_remote(
         return resolve_url(trimmed, &ytdlp_path);
     }
 
-    let mut results = Vec::new();
     match platform.to_ascii_lowercase().as_str() {
-        "youtube" => results = ytdlp_search(&ytdlp_path, "youtube", trimmed, limit)?,
-        "soundcloud" => results = ytdlp_search(&ytdlp_path, "soundcloud", trimmed, limit)?,
-        "bandcamp" => results = search_bandcamp(trimmed, limit)?,
+        "youtube" => ytdlp_search(&ytdlp_path, "youtube", trimmed, limit),
+        "soundcloud" => ytdlp_search(&ytdlp_path, "soundcloud", trimmed, limit),
+        "bandcamp" => search_bandcamp(trimmed, limit),
         _ => {
-            if let Ok(mut yt) = ytdlp_search(&ytdlp_path, "youtube", trimmed, limit) {
+            let p1 = ytdlp_path.clone();
+            let q1 = trimmed.to_string();
+            let h_yt = thread::spawn(move || ytdlp_search(&p1, "youtube", &q1, limit).unwrap_or_default());
+
+            let p2 = ytdlp_path.clone();
+            let q2 = trimmed.to_string();
+            let h_sc = thread::spawn(move || ytdlp_search(&p2, "soundcloud", &q2, 4).unwrap_or_default());
+
+            let q3 = trimmed.to_string();
+            let h_bc = thread::spawn(move || search_bandcamp(&q3, 4).unwrap_or_default());
+
+            let mut results = Vec::new();
+            if let Ok(mut yt) = h_yt.join() {
                 results.append(&mut yt);
             }
-            if let Ok(mut sc) = ytdlp_search(&ytdlp_path, "soundcloud", trimmed, limit) {
+            if let Ok(mut sc) = h_sc.join() {
                 results.append(&mut sc);
             }
-            if let Ok(mut bc) = search_bandcamp(trimmed, limit) {
+            if let Ok(mut bc) = h_bc.join() {
                 results.append(&mut bc);
             }
+            Ok(results)
         }
     }
-    Ok(results)
+}
+
+/// Instantly resolves a direct playable CDN audio URL without downloading the whole song.
+pub fn resolve_stream_url(source_url: &str, bin_dir: &Path) -> Result<ResolvedAudio, String> {
+    let ytdlp_path = ensure_ytdlp(bin_dir)?;
+    let stdout = run_ytdlp(
+        &ytdlp_path,
+        &[
+            "-f",
+            "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio[ext=mp3]/bestaudio/best",
+            "--no-playlist",
+            "--no-warnings",
+            "-j",
+            source_url,
+        ],
+    )?;
+
+    let first_line = stdout
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .ok_or_else(|| "Audio engine returned empty metadata".to_string())?;
+
+    let entry: YtDlpEntry = serde_json::from_str(first_line)
+        .map_err(|e| format!("Failed to parse audio metadata: {e}"))?;
+
+    let stream_url = entry
+        .url
+        .ok_or_else(|| "No playable audio stream found".to_string())?;
+
+    let content_type = entry.ext.as_deref().map(|ext| match ext {
+        "m4a" | "mp4" => "audio/mp4".to_string(),
+        "webm" => "audio/webm".to_string(),
+        "mp3" => "audio/mpeg".to_string(),
+        "ogg" | "opus" => "audio/ogg".to_string(),
+        _ => "audio/mp4".to_string(),
+    });
+
+    Ok(ResolvedAudio {
+        stream_url,
+        content_type,
+        http_headers: entry.http_headers.unwrap_or_default(),
+    })
 }
 
 fn ytdlp_search(
@@ -173,57 +233,6 @@ pub fn resolve_url(url: &str, ytdlp_path: &Path) -> Result<Vec<Track>, String> {
         ],
     )?;
     Ok(parse_ytdlp_lines(&stdout, platform))
-}
-
-pub fn download_to_cache(
-    source_url: &str,
-    cache_dir: &Path,
-    bin_dir: &Path,
-) -> Result<PathBuf, String> {
-    let ytdlp_path = ensure_ytdlp(bin_dir)?;
-    fs::create_dir_all(cache_dir).map_err(|e| format!("Failed to create cache dir: {e}"))?;
-
-    let mut hasher = DefaultHasher::new();
-    source_url.hash(&mut hasher);
-    let stem = format!("{:016x}", hasher.finish());
-
-    if let Ok(entries) = fs::read_dir(cache_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.file_stem().and_then(|s| s.to_str()) == Some(&stem) {
-                return Ok(p);
-            }
-        }
-    }
-
-    let template = cache_dir.join(format!("{stem}.%(ext)s"));
-    let template_str = template
-        .to_str()
-        .ok_or_else(|| "Invalid cache path".to_string())?;
-
-    run_ytdlp(
-        &ytdlp_path,
-        &[
-            "-f",
-            "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[ext=webm]/bestaudio",
-            "--no-playlist",
-            "--no-warnings",
-            "-o",
-            template_str,
-            source_url,
-        ],
-    )?;
-
-    if let Ok(entries) = fs::read_dir(cache_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.file_stem().and_then(|s| s.to_str()) == Some(&stem) {
-                return Ok(p);
-            }
-        }
-    }
-
-    Err("Audio engine finished but cached file was not found".into())
 }
 
 pub fn scan_local_folder(root: &Path) -> Vec<Track> {

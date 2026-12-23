@@ -10,33 +10,54 @@ use db::Db;
 use models::{LyricLine, PlayReadyResponse, Playlist, Track};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use stream_server::StreamRegistry;
 use tauri::{Manager, State};
 
 struct AppState {
     db: Mutex<Db>,
-    cache_dir: PathBuf,
     bin_dir: PathBuf,
     audio_port: u16,
+    streams: StreamRegistry,
 }
 
 #[tauri::command]
-fn ensure_audio_engine(state: State<'_, AppState>) -> Result<bool, String> {
-    let existed = state.bin_dir.join(providers::ytdlp_filename()).exists();
-    providers::ensure_ytdlp(&state.bin_dir)?;
-    Ok(!existed)
+async fn ensure_audio_engine(state: State<'_, AppState>) -> Result<bool, String> {
+    let bin_dir = state.bin_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let existed = bin_dir.join(providers::ytdlp_filename()).exists();
+        providers::ensure_ytdlp(&bin_dir)?;
+        Ok(!existed)
+    })
+    .await
+    .map_err(|e| format!("Task error: {e}"))?
 }
 
 #[tauri::command]
-fn search_tracks(state: State<'_, AppState>, query: String, platform: String) -> Result<Vec<Track>, String> {
+async fn search_tracks(
+    state: State<'_, AppState>,
+    query: String,
+    platform: String,
+) -> Result<Vec<Track>, String> {
     if platform.eq_ignore_ascii_case("local") {
         let db = state.db.lock().map_err(|_| "DB lock error")?;
         return Ok(db.list_local_tracks(&query));
     }
-    providers::search_remote(&query, &platform, 8, &state.bin_dir)
+    let bin_dir = state.bin_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        providers::search_remote(&query, &platform, 8, &bin_dir)
+    })
+    .await
+    .map_err(|e| format!("Search task error: {e}"))?
 }
 
+/// Non-blocking instant playback prep:
+/// - Local files stream directly from disk via localhost Range server.
+/// - Remote tracks resolve the direct CDN stream URL in a background thread (no full download!).
 #[tauri::command]
-fn prepare_track(state: State<'_, AppState>, track: Track) -> Result<PlayReadyResponse, String> {
+async fn prepare_track(
+    state: State<'_, AppState>,
+    track: Track,
+) -> Result<PlayReadyResponse, String> {
     {
         let db = state.db.lock().map_err(|_| "DB lock error")?;
         let _ = db.upsert_track(&track);
@@ -59,27 +80,54 @@ fn prepare_track(state: State<'_, AppState>, track: Track) -> Result<PlayReadyRe
         }
     }
 
-    let downloaded = providers::download_to_cache(&track.source_id, &state.cache_dir, &state.bin_dir)?;
-    let path_str = downloaded.to_string_lossy().into_owned();
+    let source_id = track.source_id.clone();
+    let audio_port = state.audio_port;
+    let streams = state.streams.clone();
 
-    {
-        let db = state.db.lock().map_err(|_| "DB lock error")?;
-        let _ = db.set_cached_path(&track.source_id, &path_str);
+    // Instant replay if CDN stream URL is already cached in memory
+    if stream_server::get_upstream(&streams, &source_id).is_some() {
+        let stream_url = format!(
+            "http://127.0.0.1:{audio_port}/proxy?id={}",
+            urlencoding::encode(&source_id)
+        );
+        return Ok(PlayReadyResponse {
+            stream_url,
+            local_path: String::new(),
+        });
     }
 
+    let bin_dir = state.bin_dir.clone();
+    let resolved = tauri::async_runtime::spawn_blocking(move || {
+        providers::resolve_stream_url(&source_id, &bin_dir)
+    })
+    .await
+    .map_err(|e| format!("Resolve task error: {e}"))??;
+
+    stream_server::put_upstream(
+        &streams,
+        &track.source_id,
+        resolved.stream_url,
+        resolved.content_type,
+        resolved.http_headers,
+    );
+
     let stream_url = format!(
-        "http://127.0.0.1:{}/stream?path={}",
-        state.audio_port,
-        urlencoding::encode(&path_str)
+        "http://127.0.0.1:{audio_port}/proxy?id={}",
+        urlencoding::encode(&track.source_id)
     );
     Ok(PlayReadyResponse {
         stream_url,
-        local_path: path_str,
+        local_path: String::new(),
     })
 }
 
 #[tauri::command]
-fn get_lyrics(state: State<'_, AppState>, source_id: String, artist: String, title: String) -> Result<Vec<LyricLine>, String> {
+async fn get_lyrics(
+    state: State<'_, AppState>,
+    source_id: String,
+    artist: String,
+    title: String,
+) -> Result<Vec<LyricLine>, String> {
     {
         let db = state.db.lock().map_err(|_| "DB lock error")?;
         if let Some(cached) = db.get_cached_lyrics(&source_id) {
@@ -87,24 +135,33 @@ fn get_lyrics(state: State<'_, AppState>, source_id: String, artist: String, tit
         }
     }
 
-    let Some(raw) = lyrics::fetch_lyrics(&artist, &title) else {
+    let raw = tauri::async_runtime::spawn_blocking(move || lyrics::fetch_lyrics(&artist, &title))
+        .await
+        .map_err(|e| format!("Lyrics task error: {e}"))?;
+
+    let Some(raw_text) = raw else {
         return Ok(Vec::new());
     };
 
     {
         let db = state.db.lock().map_err(|_| "DB lock error")?;
-        db.save_cached_lyrics(&source_id, &raw);
+        db.save_cached_lyrics(&source_id, &raw_text);
     }
 
-    Ok(lyrics::parse_lrc(&raw))
+    Ok(lyrics::parse_lrc(&raw_text))
 }
 
 #[tauri::command]
-fn pick_and_scan_local_folder(state: State<'_, AppState>) -> Result<Vec<Track>, String> {
-    let Some(folder) = rfd::FileDialog::new().pick_folder() else {
-        return Ok(Vec::new());
-    };
-    let found = providers::scan_local_folder(&folder);
+async fn pick_and_scan_local_folder(state: State<'_, AppState>) -> Result<Vec<Track>, String> {
+    let found = tauri::async_runtime::spawn_blocking(|| {
+        let Some(folder) = rfd::FileDialog::new().pick_folder() else {
+            return Vec::new();
+        };
+        providers::scan_local_folder(&folder)
+    })
+    .await
+    .map_err(|e| format!("Scan task error: {e}"))?;
+
     let db = state.db.lock().map_err(|_| "DB lock error")?;
     for track in &found {
         let _ = db.upsert_track(track);
@@ -161,7 +218,8 @@ fn remove_track_from_playlist(state: State<'_, AppState>, playlist_id: i64, sour
 }
 
 fn main() {
-    let audio_port = stream_server::start_audio_server();
+    let streams = stream_server::new_stream_registry();
+    let audio_port = stream_server::start_audio_server(streams.clone());
 
     tauri::Builder::default()
         .setup(move |app| {
@@ -171,15 +229,14 @@ fn main() {
                 .unwrap_or_else(|_| PathBuf::from("."));
             let _ = std::fs::create_dir_all(&app_data);
             let db_path = app_data.join("glasswave.db");
-            let cache_dir = app_data.join("cache");
             let bin_dir = app_data.join("bin");
             let db = Db::open(&db_path).expect("Failed to open SQLite database");
 
             app.manage(AppState {
                 db: Mutex::new(db),
-                cache_dir,
                 bin_dir,
                 audio_port,
+                streams,
             });
 
             if let Some(window) = app.get_webview_window("main") {
@@ -194,7 +251,7 @@ fn main() {
                 }
                 #[cfg(target_os = "windows")]
                 {
-                    let _ = window_vibrancy::apply_acrylic(&window, Some((12, 14, 20, 175)));
+                    let _ = window_vibrancy::apply_acrylic(&window, Some((10, 12, 18, 210)));
                 }
             }
             Ok(())

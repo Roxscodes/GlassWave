@@ -1,7 +1,7 @@
 /* Spotify-inspired frosted glass theme */
 :root {
-  --glass-bg: rgba(16, 18, 24, 0.56);
-  --glass-bg-strong: rgba(12, 14, 19, 0.74);
+  --glass-bg: rgba(10, 12, 18, 0.72);
+  --glass-bg-strong: rgba(8, 10, 15, 0.84);
   --glass-card: rgba(255, 255, 255, 0.055);
   --glass-card-hover: rgba(255, 255, 255, 0.11);
   --glass-border: rgba(255, 255, 255, 0.09);
@@ -59,7 +59,7 @@ html, body {
   display: flex;
   gap: 8px;
   padding: 8px 8px 0 8px;
-  height: calc(100vh - 96px);
+  height: calc(100vh - 114px);
 }
 
 /* SIDEBAR */
@@ -572,11 +572,11 @@ html, body {
   position: relative;
   z-index: 2;
   margin: 8px;
-  height: 80px;
+  height: 98px;
   padding: 0 18px;
   background: var(--glass-bg-strong);
   display: grid;
-  grid-template-columns: 280px 1fr 240px;
+  grid-template-columns: 260px 1fr 270px;
   align-items: center;
   gap: 16px;
 }
@@ -631,9 +631,10 @@ html, body {
 .transport-row {
   position: relative;
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: center;
-  height: 36px;
+  height: 34px;
+  z-index: 3;
 }
 
 .transport-buttons {
@@ -657,14 +658,51 @@ html, body {
 
 .play-circle:hover { transform: scale(1.07); }
 
-/* Slim non-circle EQ visualizer anchored directly ABOVE the right side of the timeline */
-.timeline-eq {
+.timeline-stage {
+  position: relative;
+  padding-top: 26px;
+}
+
+/* Smooth glowing multi-layer neon wave sitting directly ON TOP of the song timeline */
+.timeline-wave {
   position: absolute;
-  right: 38px;
-  bottom: -2px;
-  width: 150px;
-  height: 26px;
-  pointer-events: none;
+  left: 42px;
+  right: 42px;
+  bottom: 10px;
+  width: calc(100% - 84px);
+  height: 44px;
+  cursor: pointer;
+  z-index: 1;
+}
+
+.timeline-row {
+  position: relative;
+  z-index: 2;
+}
+
+.pill-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.pill-toggle:hover {
+  background: rgba(255, 255, 255, 0.15);
+}
+
+.pill-toggle.active {
+  background: rgba(29, 185, 84, 0.22);
+  border-color: var(--accent-bright);
+  color: var(--accent-bright);
 }
 
 .timeline-row {
