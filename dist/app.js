@@ -336,6 +336,33 @@ async function callBackend(cmd, args = {}) {
   return invoke(cmd, args);
 }
 
+const prefetchedIds = new Set();
+let hoverPrefetchTimer = null;
+
+function prefetchTrackSilent(track) {
+  if (!track || !invoke) return;
+  if (track.platform === "local" || String(track.source_id || "").startsWith("local://")) return;
+  if (prefetchedIds.has(track.source_id)) return;
+  prefetchedIds.add(track.source_id);
+  callBackend("prefetch_track", { track }).catch(() => {
+    prefetchedIds.delete(track.source_id);
+  });
+}
+
+function scheduleHoverPrefetch(track) {
+  clearTimeout(hoverPrefetchTimer);
+  if (!track || prefetchedIds.has(track.source_id)) return;
+  hoverPrefetchTimer = setTimeout(() => prefetchTrackSilent(track), 110);
+}
+
+function prefetchQueueNeighbors() {
+  if (!state.queue.length || state.currentIndex < 0) return;
+  const nextTrack = state.queue[state.currentIndex + 1];
+  const prevTrack = state.queue[state.currentIndex - 1];
+  if (nextTrack) prefetchTrackSilent(nextTrack);
+  if (prevTrack) setTimeout(() => prefetchTrackSilent(prevTrack), 400);
+}
+
 async function playTrack(track, listContext = null) {
   if (Array.isArray(listContext) && listContext.length) {
     state.queue = [...listContext];
@@ -359,23 +386,33 @@ async function startCurrentTrack() {
   const myReq = ++playRequestId;
   audio.pause();
   updateNowPlayingUI(track);
-  showToast(`Streaming "${track.title}"...`, 0);
   loadLyrics(track);
+
+  // Only show loading toast if resolving takes >220ms (instant switches stay completely silent)
+  const loadingToastTimer = setTimeout(() => {
+    if (myReq === playRequestId) showToast(`Loading "${track.title}"...`, 0);
+  }, 220);
 
   try {
     const ready = await callBackend("prepare_track", { track });
-    if (myReq !== playRequestId) return; // user switched to another track already
+    if (myReq !== playRequestId) {
+      clearTimeout(loadingToastTimer);
+      return;
+    }
     initAudioVisualizer();
     audio.src = ready.stream_url;
     await audio.play();
+    clearTimeout(loadingToastTimer);
     if (myReq !== playRequestId) return;
     toastEl.classList.add("hidden");
     updatePlayButtons(true);
     startVisualizerLoop();
+    prefetchQueueNeighbors();
     refreshHomeData();
     if (state.drawerOpen && state.drawerTab === "queue") renderDrawer();
     renderMainView();
   } catch (err) {
+    clearTimeout(loadingToastTimer);
     if (myReq !== playRequestId) return;
     showToast(`Playback failed: ${err}`, 4500);
     updatePlayButtons(false);
@@ -558,6 +595,8 @@ function renderHome() {
       </div>
       <div class="card-title">${esc(track.title)}</div>
       <div class="card-sub">${esc(track.artist)}</div>`;
+    card.onmouseenter = () => scheduleHoverPrefetch(track);
+    card.onmouseleave = () => clearTimeout(hoverPrefetchTimer);
     card.onclick = () => playTrack(track, state.recentTracks);
     grid.append(card);
   }
@@ -663,6 +702,8 @@ function buildTrackTable(tracks, playlistId) {
       <div class="track-dur">${track.duration_secs ? fmtTime(track.duration_secs) : "—"}</div>
       <div class="row-actions"></div>`;
 
+    row.onmouseenter = () => scheduleHoverPrefetch(track);
+    row.onmouseleave = () => clearTimeout(hoverPrefetchTimer);
     row.querySelector(".track-thumb").onclick = () => playTrack(track, tracks);
     row.querySelector(".track-meta").onclick = () => playTrack(track, tracks);
 
@@ -756,6 +797,8 @@ function renderDrawer() {
           <div class="playlist-name">${esc(t.title)}</div>
           <div class="playlist-sub">${esc(t.artist)}</div>
         </div>`;
+      item.onmouseenter = () => scheduleHoverPrefetch(t);
+      item.onmouseleave = () => clearTimeout(hoverPrefetchTimer);
       item.onclick = () => {
         state.currentIndex = idx;
         startCurrentTrack();
@@ -836,6 +879,7 @@ async function runLiveSearch(rawQuery) {
     state.isSearching = false;
     state.searchResults = results;
     if (state.view === "search") renderSearch();
+    if (results.length > 0) prefetchTrackSilent(results[0]);
   } catch (err) {
     if (myId !== searchRequestId) return;
     state.isSearching = false;

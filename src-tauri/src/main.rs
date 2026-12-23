@@ -10,19 +10,96 @@ use db::Db;
 use models::{LyricLine, PlayReadyResponse, Playlist, Track};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use stream_server::StreamRegistry;
 use tauri::{Manager, State};
 
 type SearchCache = Arc<Mutex<HashMap<String, (Instant, Vec<Track>)>>>;
+type InFlightSlot = Arc<(Mutex<Option<Result<(), String>>>, Condvar)>;
+type InFlightMap = Arc<Mutex<HashMap<String, InFlightSlot>>>;
 
 struct AppState {
     db: Mutex<Db>,
     bin_dir: PathBuf,
     audio_port: u16,
     streams: StreamRegistry,
+    http_agent: ureq::Agent,
+    in_flight: InFlightMap,
     search_cache: SearchCache,
+}
+
+fn resolve_and_cache_stream(
+    source_id: &str,
+    bin_dir: &PathBuf,
+    streams: &StreamRegistry,
+    in_flight: &InFlightMap,
+    agent: &ureq::Agent,
+    warm_head: bool,
+) -> Result<(), String> {
+    if stream_server::get_upstream(streams, source_id).is_some() {
+        if warm_head {
+            stream_server::warm_head_chunk(agent, streams, source_id);
+        }
+        return Ok(());
+    }
+
+    let (slot, is_owner) = {
+        let mut map = in_flight
+            .lock()
+            .map_err(|_| "InFlight lock error".to_string())?;
+        if let Some(existing) = map.get(source_id) {
+            (existing.clone(), false)
+        } else {
+            let created = Arc::new((Mutex::new(None), Condvar::new()));
+            map.insert(source_id.to_string(), created.clone());
+            (created, true)
+        }
+    };
+
+    if !is_owner {
+        let (lock, cvar) = &*slot;
+        let mut guard = lock
+            .lock()
+            .map_err(|_| "Condvar lock error".to_string())?;
+        while guard.is_none() {
+            guard = cvar
+                .wait(guard)
+                .map_err(|_| "Condvar wait error".to_string())?;
+        }
+        return guard.clone().unwrap_or(Ok(()));
+    }
+
+    let res = match providers::resolve_stream_url(source_id, bin_dir) {
+        Ok(resolved) => {
+            stream_server::put_upstream(
+                streams,
+                source_id,
+                resolved.stream_url,
+                resolved.content_type,
+                resolved.http_headers,
+            );
+            Ok(())
+        }
+        Err(e) => Err(e),
+    };
+
+    {
+        let (lock, cvar) = &*slot;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(res.clone());
+            cvar.notify_all();
+        }
+    }
+    if let Ok(mut map) = in_flight.lock() {
+        map.remove(source_id);
+    }
+
+    if res.is_ok() && warm_head {
+        stream_server::warm_head_chunk(agent, streams, source_id);
+    }
+
+    res
 }
 
 #[tauri::command]
@@ -48,7 +125,11 @@ async fn search_tracks(
         return Ok(db.list_local_tracks(&query));
     }
 
-    let cache_key = format!("{}::{}", platform.to_ascii_lowercase(), query.trim().to_ascii_lowercase());
+    let cache_key = format!(
+        "{}::{}",
+        platform.to_ascii_lowercase(),
+        query.trim().to_ascii_lowercase()
+    );
     if let Ok(cache) = state.search_cache.lock() {
         if let Some((expires, cached)) = cache.get(&cache_key) {
             if *expires > Instant::now() {
@@ -68,15 +149,40 @@ async fn search_tracks(
         if cache.len() > 80 {
             cache.clear();
         }
-        cache.insert(cache_key, (Instant::now() + Duration::from_secs(300), results.clone()));
+        cache.insert(
+            cache_key,
+            (Instant::now() + Duration::from_secs(300), results.clone()),
+        );
     }
 
     Ok(results)
 }
 
+/// Silently pre-resolves and pre-buffers the first 384 KB of an upcoming or hovered track
+/// so switching to it starts playback immediately.
+#[tauri::command]
+async fn prefetch_track(state: State<'_, AppState>, track: Track) -> Result<bool, String> {
+    if track.platform.eq_ignore_ascii_case("local") || track.source_id.starts_with("local://") {
+        return Ok(true);
+    }
+
+    let source_id = track.source_id.clone();
+    let bin_dir = state.bin_dir.clone();
+    let streams = state.streams.clone();
+    let in_flight = state.in_flight.clone();
+    let agent = state.http_agent.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        resolve_and_cache_stream(&source_id, &bin_dir, &streams, &in_flight, &agent, true)
+            .map(|_| true)
+    })
+    .await
+    .map_err(|e| format!("Prefetch task error: {e}"))?
+}
+
 /// Non-blocking instant playback prep:
 /// - Local files stream directly from disk via localhost Range server.
-/// - Remote tracks resolve the direct CDN stream URL in a background thread (no full download!).
+/// - Remote tracks hit the prefetched RAM head-chunk / in-flight resolver or resolve immediately.
 #[tauri::command]
 async fn prepare_track(
     state: State<'_, AppState>,
@@ -108,7 +214,7 @@ async fn prepare_track(
     let audio_port = state.audio_port;
     let streams = state.streams.clone();
 
-    // Instant replay if CDN stream URL is already cached in memory
+    // Instant switch if CDN URL is already resolved in memory
     if stream_server::get_upstream(&streams, &source_id).is_some() {
         let stream_url = format!(
             "http://127.0.0.1:{audio_port}/proxy?id={}",
@@ -121,23 +227,19 @@ async fn prepare_track(
     }
 
     let bin_dir = state.bin_dir.clone();
-    let resolved = tauri::async_runtime::spawn_blocking(move || {
-        providers::resolve_stream_url(&source_id, &bin_dir)
+    let in_flight = state.in_flight.clone();
+    let agent = state.http_agent.clone();
+    let sid_bg = source_id.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        resolve_and_cache_stream(&sid_bg, &bin_dir, &streams, &in_flight, &agent, false)
     })
     .await
     .map_err(|e| format!("Resolve task error: {e}"))??;
 
-    stream_server::put_upstream(
-        &streams,
-        &track.source_id,
-        resolved.stream_url,
-        resolved.content_type,
-        resolved.http_headers,
-    );
-
     let stream_url = format!(
         "http://127.0.0.1:{audio_port}/proxy?id={}",
-        urlencoding::encode(&track.source_id)
+        urlencoding::encode(&source_id)
     );
     Ok(PlayReadyResponse {
         stream_url,
@@ -230,20 +332,29 @@ fn get_playlist_tracks(state: State<'_, AppState>, playlist_id: i64) -> Result<V
 }
 
 #[tauri::command]
-fn add_track_to_playlist(state: State<'_, AppState>, playlist_id: i64, track: Track) -> Result<(), String> {
+fn add_track_to_playlist(
+    state: State<'_, AppState>,
+    playlist_id: i64,
+    track: Track,
+) -> Result<(), String> {
     let db = state.db.lock().map_err(|_| "DB lock error")?;
     db.add_track_to_playlist(playlist_id, &track)
 }
 
 #[tauri::command]
-fn remove_track_from_playlist(state: State<'_, AppState>, playlist_id: i64, source_id: String) -> Result<(), String> {
+fn remove_track_from_playlist(
+    state: State<'_, AppState>,
+    playlist_id: i64,
+    source_id: String,
+) -> Result<(), String> {
     let db = state.db.lock().map_err(|_| "DB lock error")?;
     db.remove_track_from_playlist(playlist_id, &source_id)
 }
 
 fn main() {
     let streams = stream_server::new_stream_registry();
-    let audio_port = stream_server::start_audio_server(streams.clone());
+    let http_agent = stream_server::create_agent();
+    let audio_port = stream_server::start_audio_server(streams.clone(), http_agent.clone());
 
     tauri::Builder::default()
         .setup(move |app| {
@@ -261,6 +372,8 @@ fn main() {
                 bin_dir,
                 audio_port,
                 streams,
+                http_agent,
+                in_flight: Arc::new(Mutex::new(HashMap::new())),
                 search_cache: Arc::new(Mutex::new(HashMap::new())),
             });
 
@@ -284,6 +397,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             ensure_audio_engine,
             search_tracks,
+            prefetch_track,
             prepare_track,
             get_lyrics,
             pick_and_scan_local_folder,
