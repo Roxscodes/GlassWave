@@ -1,21 +1,24 @@
-# GlassWave (Tauri 2 — Zero-Setup Frosted-Glass Music Player)
+# GlassWave (Windows — Tauri 2 Frosted-Glass Music Player)
 
-A lightweight, 100% free personal desktop music player powered by **Rust + Tauri 2** (with **zero `node_modules`** and **zero manual `yt-dlp` / `PATH` setup**).
+A lightweight, 100% free personal Windows desktop music player powered by **Rust + Tauri 2** (with **zero `node_modules`** and **zero manual `yt-dlp` / `PATH` setup**).
 
 ## What's Included
-- **Zero-setup audio engine:** Automatically downloads the official `yt-dlp` binary into GlassWave's own app data folder on first launch. No terminal commands or `PATH` edits needed.
-- **Spotify-grade frosted glass UI:** Native macOS vibrancy (`NSVisualEffectView`) + Windows Acrylic blur, dynamic blurred cover-art ambient glow, hover-reveal circular play buttons, numbered playlist tables, and custom scrubbable timeline.
-- **Timeline EQ Visualizer:** Real-time Web Audio API FFT slim vertical bars rising directly **above the right side of the song timeline** (non-circular).
-- **100% Free Sources:** Search & stream **YouTube**, **SoundCloud**, and **Bandcamp** (cached locally for offline replay), plus **Local Files** with native OS folder picker.
-- **Synced Lyrics:** Free time-synced `.lrc` lyrics from **LRCLIB** cached in SQLite — click any lyric line to jump to that timestamp.
+- **Zero-setup audio engine:** Automatically downloads `yt-dlp.exe` into GlassWave's app data folder on first launch. No terminal commands or `PATH` edits needed.
+- **Spotify-grade frosted glass UI:** Native Windows Acrylic blur, dynamic blurred cover-art ambient glow, Full-Window Focus Mode with edge-hover sliding panels, and custom playlists.
+- **Liquid-Wave Scrubbable Timeline:** Real-time Web Audio API FFT smooth wave that doubles as the seek bar, backed by RAM track caching for instant fast-forward and rewind.
+- **100% Free Sources:** Search & stream **YouTube**, **SoundCloud**, and **Bandcamp**, plus **Local Files** with native Windows folder picker.
+- **Smooth Synced Lyrics:** Free time-synced `.lrc` lyrics from **LRCLIB** cached in SQLite with smooth 60fps damped sliding — click any lyric line to jump straight to that timestamp.
 
-## Get a Double-Click Setup Installer (`.exe` / `.dmg`)
+## Build Windows Installer (`.exe` / `.msi`)
 
-### Option 1: Free Cloud Build (GitHub Actions)
-1. Push this folder to a private GitHub repo.
-2. Go to the **Actions** tab → **Build GlassWave Installers** → **Run workflow**.
-3. Download the ready-to-run **Windows `.exe` setup** or **macOS `.dmg`** from the run's Artifacts.
+### Option 1: GitHub Actions
+1. Push this repo to GitHub.
+2. Open the **Actions** tab → **Build GlassWave Windows Installer** → **Run workflow**.
+3. Download `GlassWave-Windows-Installer` from the run's Artifacts.
 
-### Option 2: 1-Click Local Build
-- **Windows:** Right-click `build-windows-setup.ps1` → **Run with PowerShell** → outputs `GlassWave_0.1.0_x64-setup.exe`.
-- **macOS:** Run `chmod +x build-macos-dmg.sh && ./build-macos-dmg.sh` → outputs `.dmg` in `src-tauri/target/release/bundle/dmg/`.
+### Option 2: Local Windows Build
+```powershell
+cargo install tauri-cli --version "^2" --locked
+cargo tauri build
+```
+Installers are generated in `src-tauri/target/release/bundle/nsis/` and `src-tauri/target/release/bundle/msi/`.

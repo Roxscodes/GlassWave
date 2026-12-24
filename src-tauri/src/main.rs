@@ -216,6 +216,11 @@ async fn prepare_track(
 
     // Instant switch if CDN URL is already resolved in memory
     if stream_server::get_upstream(&streams, &source_id).is_some() {
+        stream_server::cache_full_track_async(
+            state.http_agent.clone(),
+            streams.clone(),
+            source_id.clone(),
+        );
         let stream_url = format!(
             "http://127.0.0.1:{audio_port}/proxy?id={}",
             urlencoding::encode(&source_id)
@@ -231,11 +236,15 @@ async fn prepare_track(
     let agent = state.http_agent.clone();
     let sid_bg = source_id.clone();
 
+    let streams_bg = streams.clone();
+    let agent_bg = agent.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        resolve_and_cache_stream(&sid_bg, &bin_dir, &streams, &in_flight, &agent, false)
+        resolve_and_cache_stream(&sid_bg, &bin_dir, &streams_bg, &in_flight, &agent_bg, false)
     })
     .await
     .map_err(|e| format!("Resolve task error: {e}"))??;
+
+    stream_server::cache_full_track_async(agent, streams, source_id.clone());
 
     let stream_url = format!(
         "http://127.0.0.1:{audio_port}/proxy?id={}",
@@ -378,15 +387,6 @@ fn main() {
             });
 
             if let Some(window) = app.get_webview_window("main") {
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = window_vibrancy::apply_vibrancy(
-                        &window,
-                        window_vibrancy::NSVisualEffectMaterial::HudWindow,
-                        None,
-                        None,
-                    );
-                }
                 #[cfg(target_os = "windows")]
                 {
                     let _ = window_vibrancy::apply_acrylic(&window, Some((10, 12, 18, 210)));

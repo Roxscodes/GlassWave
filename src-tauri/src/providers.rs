@@ -35,21 +35,11 @@ pub struct ResolvedAudio {
 }
 
 pub fn ytdlp_filename() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "yt-dlp.exe"
-    } else {
-        "yt-dlp"
-    }
+    "yt-dlp.exe"
 }
 
 fn ytdlp_download_url() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
-    } else if cfg!(target_os = "macos") {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
-    } else {
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
-    }
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 }
 
 pub fn ensure_ytdlp(bin_dir: &Path) -> Result<PathBuf, String> {
@@ -76,17 +66,6 @@ pub fn ensure_ytdlp(bin_dir: &Path) -> Result<PathBuf, String> {
     io::copy(&mut reader, &mut file)
         .map_err(|e| format!("Failed while saving audio engine: {e}"))?;
     drop(file);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&tmp_path)
-            .map_err(|e| format!("Failed to read permissions: {e}"))?
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&tmp_path, perms)
-            .map_err(|e| format!("Failed to make audio engine executable: {e}"))?;
-    }
 
     fs::rename(&tmp_path, &target)
         .map_err(|e| format!("Failed to finalize audio engine binary: {e}"))?;

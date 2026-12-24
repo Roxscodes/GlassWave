@@ -45,7 +45,114 @@ const lyricScroll = {
   drawer: { pos: 0, target: null, manualUntil: 0, initialized: false },
 };
 
+const scrubState = { canvas: null, frac: null };
+let seekSeq = 0;
+let pendingSeekTime = null;
+let resumeAfterSeek = false;
+let seekSafetyTimer = null;
+
+function getDisplayTime() {
+  const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+  if (scrubState.canvas && scrubState.frac !== null && dur > 0) {
+    return scrubState.frac * dur;
+  }
+  if (pendingSeekTime !== null) {
+    return pendingSeekTime;
+  }
+  return Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+}
+
+function updateTimeLabels(curSecs, durSecs) {
+  const cur = fmtTime(curSecs);
+  const dur = fmtTime(durSecs);
+  document.getElementById("curTime").textContent = cur;
+  document.getElementById("durTime").textContent = dur;
+  const fc = document.getElementById("focusCurTime");
+  const fd = document.getElementById("focusDurTime");
+  if (fc) fc.textContent = cur;
+  if (fd) fd.textContent = dur;
+}
+
+function cancelPendingSeek() {
+  seekSeq++;
+  clearTimeout(seekSafetyTimer);
+  seekSafetyTimer = null;
+  pendingSeekTime = null;
+  resumeAfterSeek = false;
+  scrubState.canvas = null;
+  scrubState.frac = null;
+}
+
+function finishPendingSeek() {
+  clearTimeout(seekSafetyTimer);
+  seekSafetyTimer = null;
+  const shouldPlay = resumeAfterSeek;
+  pendingSeekTime = null;
+  resumeAfterSeek = false;
+  resetSmoothClock();
+  const pos = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+  if (Number.isFinite(audio.duration) && audio.duration > 0) {
+    updateTimeLabels(pos, audio.duration);
+  }
+  syncActiveLyric(pos, false);
+  redrawStaticTimeline();
+  if (shouldPlay && audio.src) {
+    audio.play().then(() => {
+      updatePlayButtons(true);
+      startVisualizerLoop();
+      startLyricLoop();
+    }).catch(() => {
+      updatePlayButtons(false);
+    });
+  }
+}
+
+function commitSeek(targetSec) {
+  if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
+  const maxPos = Math.max(0, audio.duration - 0.05);
+  const clamped = Math.min(Math.max(0, targetSec), maxPos);
+  const mySeek = ++seekSeq;
+  const shouldResume = !audio.paused || resumeAfterSeek;
+
+  clearTimeout(seekSafetyTimer);
+  pendingSeekTime = clamped;
+  resumeAfterSeek = shouldResume;
+
+  // Immediately stop stale audio buffer from playing while the new byte range seeks
+  if (shouldResume && !audio.paused) {
+    audio.pause();
+  }
+
+  updateTimeLabels(clamped, audio.duration);
+  redrawStaticTimeline();
+  syncActiveLyric(clamped, false);
+  startLyricLoop();
+
+  try {
+    audio.currentTime = clamped;
+  } catch {
+    cancelPendingSeek();
+    return;
+  }
+
+  if (!audio.seeking) {
+    finishPendingSeek();
+    return;
+  }
+
+  seekSafetyTimer = setTimeout(() => {
+    if (mySeek !== seekSeq) return;
+    finishPendingSeek();
+  }, 2500);
+}
+
 function getSmoothAudioTime(now) {
+  if (scrubState.canvas && scrubState.frac !== null) {
+    return getDisplayTime();
+  }
+  if (pendingSeekTime !== null) {
+    return pendingSeekTime;
+  }
   const ct = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
   if (ct !== smoothClock.audioTime) {
     smoothClock.audioTime = ct;
@@ -181,7 +288,11 @@ function initAudioVisualizer() {
     return;
   }
   const Ctx = window.AudioContext || window.webkitAudioContext;
-  audioCtx = new Ctx();
+  try {
+    audioCtx = new Ctx({ latencyHint: "interactive" });
+  } catch {
+    audioCtx = new Ctx();
+  }
   const src = audioCtx.createMediaElementSource(audio);
   analyser = audioCtx.createAnalyser();
   analyser.fftSize = 256;
@@ -279,7 +390,7 @@ function renderWaveTimeline(canvas, now, isFocus) {
   const t = now * 0.0035;
 
   const frac = (Number.isFinite(audio.duration) && audio.duration > 0)
-    ? Math.min(1, Math.max(0, audio.currentTime / audio.duration))
+    ? Math.min(1, Math.max(0, getDisplayTime() / audio.duration))
     : 0;
   const playX = frac * w;
 
@@ -494,6 +605,7 @@ async function startCurrentTrack() {
   if (!track) return;
 
   const myReq = ++playRequestId;
+  cancelPendingSeek();
   audio.pause();
   updateNowPlayingUI(track);
   loadLyrics(track);
@@ -622,10 +734,7 @@ function renderFocusLyrics() {
       p.onclick = () => {
         if (Number.isFinite(audio.duration)) {
           lyricScroll.focus.manualUntil = 0;
-          audio.currentTime = line.time_secs;
-          resetSmoothClock();
-          syncActiveLyric(line.time_secs, false);
-          startLyricLoop();
+          commitSeek(line.time_secs);
         }
       };
     }
@@ -921,10 +1030,7 @@ function renderDrawer() {
         p.onclick = () => {
           if (Number.isFinite(audio.duration)) {
             lyricScroll.drawer.manualUntil = 0;
-            audio.currentTime = line.time_secs;
-            resetSmoothClock();
-            syncActiveLyric(line.time_secs, false);
-            startLyricLoop();
+            commitSeek(line.time_secs);
           }
         };
       }
@@ -1103,6 +1209,12 @@ document.getElementById("createPlaylistBtn").onclick = async () => {
 
 document.getElementById("playPauseBtn").onclick = () => {
   if (!audio.src) return;
+  if (resumeAfterSeek) {
+    cancelPendingSeek();
+    audio.pause();
+    updatePlayButtons(false);
+    return;
+  }
   if (audio.paused) {
     initAudioVisualizer();
     audio.play();
@@ -1129,8 +1241,8 @@ document.getElementById("nextBtn").onclick = () => {
 };
 
 document.getElementById("prevBtn").onclick = () => {
-  if (audio.currentTime > 3) {
-    audio.currentTime = 0;
+  if (getDisplayTime() > 3) {
+    commitSeek(0);
     return;
   }
   if (state.currentIndex > 0) {
@@ -1161,25 +1273,41 @@ document.querySelectorAll(".drawer-tab").forEach(tab => {
 });
 
 // Wave-as-Timeline scrubbing (works on both normal bar wave & Focus Mode wave)
-let activeScrubCanvas = null;
-
-function seekFromWave(canvas, clientX) {
-  if (!canvas || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
+// Previews smoothly at 60fps while dragging and commits a single crisp seek on release.
+function calcWaveFrac(canvas, clientX) {
   const rect = canvas.getBoundingClientRect();
-  const frac = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-  audio.currentTime = frac * audio.duration;
-  resetSmoothClock();
+  if (rect.width <= 0) return 0;
+  return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+}
+
+function previewScrub(canvas, clientX) {
+  if (!canvas || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
+  const frac = calcWaveFrac(canvas, clientX);
+  scrubState.frac = frac;
+  const previewSec = frac * audio.duration;
+  updateTimeLabels(previewSec, audio.duration);
   redrawStaticTimeline();
-  syncActiveLyric(audio.currentTime, false);
-  startLyricLoop();
+  syncActiveLyric(previewSec, false);
+}
+
+function finishWaveScrub() {
+  if (!scrubState.canvas) return;
+  const frac = scrubState.frac;
+  scrubState.canvas = null;
+  scrubState.frac = null;
+  if (frac !== null && Number.isFinite(audio.duration) && audio.duration > 0) {
+    commitSeek(frac * audio.duration);
+  }
 }
 
 for (const id of ["eqCanvas", "focusWaveCanvas"]) {
   const c = document.getElementById(id);
   if (!c) continue;
   c.addEventListener("mousedown", (e) => {
-    activeScrubCanvas = c;
-    seekFromWave(c, e.clientX);
+    if (e.button !== 0) return;
+    if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
+    scrubState.canvas = c;
+    previewScrub(c, e.clientX);
   });
   c.addEventListener("dblclick", () => {
     wavePalette = wavePalette === "prism" ? "emerald" : "prism";
@@ -1187,9 +1315,10 @@ for (const id of ["eqCanvas", "focusWaveCanvas"]) {
   });
 }
 window.addEventListener("mousemove", (e) => {
-  if (activeScrubCanvas) seekFromWave(activeScrubCanvas, e.clientX);
+  if (scrubState.canvas) previewScrub(scrubState.canvas, e.clientX);
 });
-window.addEventListener("mouseup", () => { activeScrubCanvas = null; });
+window.addEventListener("mouseup", finishWaveScrub);
+window.addEventListener("blur", finishWaveScrub);
 
 function syncVolume(val) {
   audio.volume = val;
@@ -1217,22 +1346,20 @@ document.getElementById("focusRepeatBtn")?.addEventListener("click", () => {
 
 audio.ontimeupdate = () => {
   if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
-  const cur = fmtTime(audio.currentTime);
-  const dur = fmtTime(audio.duration);
-  document.getElementById("curTime").textContent = cur;
-  document.getElementById("durTime").textContent = dur;
-  const fc = document.getElementById("focusCurTime");
-  const fd = document.getElementById("focusDurTime");
-  if (fc) fc.textContent = cur;
-  if (fd) fd.textContent = dur;
+  if (scrubState.canvas || pendingSeekTime !== null) return;
+  updateTimeLabels(audio.currentTime, audio.duration);
   if (audio.paused) redrawStaticTimeline();
   syncActiveLyric(audio.currentTime, false);
 };
 
 audio.addEventListener("seeked", () => {
-  resetSmoothClock();
-  syncActiveLyric(audio.currentTime || 0, false);
-  startLyricLoop();
+  if (pendingSeekTime !== null || resumeAfterSeek) {
+    finishPendingSeek();
+  } else {
+    resetSmoothClock();
+    syncActiveLyric(audio.currentTime || 0, false);
+    startLyricLoop();
+  }
 });
 
 audio.addEventListener("play", () => {
@@ -1315,7 +1442,19 @@ document.getElementById("exitFocusBtn")?.addEventListener("click", () => {
 
 
 window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && state.focusMode) setFocusMode(false);
+  if (e.key === "Escape" && state.focusMode) {
+    setFocusMode(false);
+    return;
+  }
+  const tag = document.activeElement?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA") return;
+  if (e.key === "ArrowRight" && Number.isFinite(audio.duration) && audio.duration > 0) {
+    e.preventDefault();
+    commitSeek(getDisplayTime() + 5);
+  } else if (e.key === "ArrowLeft" && Number.isFinite(audio.duration) && audio.duration > 0) {
+    e.preventDefault();
+    commitSeek(getDisplayTime() - 5);
+  }
 });
 
 function bindEdgeReveal(zoneId, panelId, bodyClass) {
