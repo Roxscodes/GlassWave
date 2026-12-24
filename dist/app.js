@@ -37,6 +37,116 @@ let smoothedSpec = new Float32Array(SPEC_POINTS);
 let rafId = null;
 let wavePalette = "prism"; // double-click wave to toggle "prism" (cyan/violet) or "emerald" (mint/cyan)
 let playRequestId = 0;
+let lyricRafId = null;
+let lastLyricFrameTime = 0;
+const smoothClock = { audioTime: 0, perfTime: 0 };
+const lyricScroll = {
+  focus: { pos: 0, target: null, manualUntil: 0, initialized: false },
+  drawer: { pos: 0, target: null, manualUntil: 0, initialized: false },
+};
+
+function getSmoothAudioTime(now) {
+  const ct = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+  if (ct !== smoothClock.audioTime) {
+    smoothClock.audioTime = ct;
+    smoothClock.perfTime = now;
+  }
+  if (!audio.paused && audio.readyState >= 2) {
+    const dt = Math.min(0.075, Math.max(0, (now - smoothClock.perfTime) / 1000));
+    return ct + dt * (audio.playbackRate || 1);
+  }
+  return ct;
+}
+
+function resetSmoothClock() {
+  smoothClock.audioTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+  smoothClock.perfTime = performance.now();
+}
+
+function setLyricScrollTarget(key, container, activeEl, instant = false) {
+  if (!container || !activeEl) return;
+  const st = lyricScroll[key];
+  const contRect = container.getBoundingClientRect();
+  if (contRect.height <= 0) return;
+  const elRect = activeEl.getBoundingClientRect();
+  const rawTarget = container.scrollTop + (elRect.top - contRect.top) - contRect.height * 0.38 + elRect.height * 0.5;
+  const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+  const clamped = Math.min(maxScroll, Math.max(0, rawTarget));
+
+  st.target = clamped;
+  if (instant || !st.initialized) {
+    st.pos = clamped;
+    st.initialized = true;
+    container.scrollTop = clamped;
+  } else if (performance.now() >= st.manualUntil && Math.abs(container.scrollTop - st.pos) > 3) {
+    st.pos = container.scrollTop;
+  }
+}
+
+function bindManualLyricScroll(container, key) {
+  if (!container || container._manualScrollBound) return;
+  container._manualScrollBound = true;
+  const pauseAuto = () => {
+    lyricScroll[key].manualUntil = performance.now() + 2800;
+    lyricScroll[key].pos = container.scrollTop;
+  };
+  container.addEventListener("wheel", pauseAuto, { passive: true });
+  container.addEventListener("touchstart", pauseAuto, { passive: true });
+}
+
+function stepSmoothLyricScroll(key, container, now, dt) {
+  if (!container) return false;
+  const st = lyricScroll[key];
+  if (st.target === null || now < st.manualUntil) return false;
+  const diff = st.target - st.pos;
+  if (Math.abs(diff) < 0.35) {
+    if (st.pos !== st.target) {
+      st.pos = st.target;
+      container.scrollTop = st.pos;
+    }
+    return false;
+  }
+  const ease = 1 - Math.exp(-6.5 * dt);
+  st.pos += diff * ease;
+  container.scrollTop = st.pos;
+  return true;
+}
+
+function startLyricLoop() {
+  if (lyricRafId) return;
+  lastLyricFrameTime = performance.now();
+
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastLyricFrameTime) / 1000));
+    lastLyricFrameTime = now;
+
+    const focusVisible = state.focusMode;
+    const drawerLyricsVisible = state.drawerOpen && state.drawerTab === "lyrics";
+
+    if (state.lyrics.length && (focusVisible || drawerLyricsVisible)) {
+      const pos = getSmoothAudioTime(now);
+      syncActiveLyric(pos, false);
+    }
+
+    let scrolling = false;
+    if (focusVisible) {
+      const focusList = document.getElementById("focusLyricsList");
+      if (stepSmoothLyricScroll("focus", focusList, now, dt)) scrolling = true;
+    }
+    if (drawerLyricsVisible) {
+      if (stepSmoothLyricScroll("drawer", drawerBody, now, dt)) scrolling = true;
+    }
+
+    const keepRunning = (focusVisible || drawerLyricsVisible) && ((!audio.paused && state.lyrics.length > 0) || scrolling);
+    if (keepRunning) {
+      lyricRafId = requestAnimationFrame(frame);
+    } else {
+      lyricRafId = null;
+    }
+  }
+
+  lyricRafId = requestAnimationFrame(frame);
+}
 
 const WAVE_THEMES = {
   prism: {
@@ -405,8 +515,10 @@ async function startCurrentTrack() {
     clearTimeout(loadingToastTimer);
     if (myReq !== playRequestId) return;
     toastEl.classList.add("hidden");
+    resetSmoothClock();
     updatePlayButtons(true);
     startVisualizerLoop();
+    startLyricLoop();
     prefetchQueueNeighbors();
     refreshHomeData();
     if (state.drawerOpen && state.drawerTab === "queue") renderDrawer();
@@ -464,6 +576,10 @@ function updatePlayButtons(isPlaying) {
 async function loadLyrics(track) {
   state.lyrics = [];
   state.activeLyricIdx = -1;
+  lyricScroll.focus.initialized = false;
+  lyricScroll.focus.target = null;
+  lyricScroll.drawer.initialized = false;
+  lyricScroll.drawer.target = null;
   if (state.drawerOpen && state.drawerTab === "lyrics") renderDrawer();
   renderFocusLyrics();
   try {
@@ -474,6 +590,8 @@ async function loadLyrics(track) {
     });
     if (state.drawerOpen && state.drawerTab === "lyrics") renderDrawer();
     renderFocusLyrics();
+    syncActiveLyric(audio.currentTime || 0, true);
+    startLyricLoop();
   } catch {
     state.lyrics = [];
     renderFocusLyrics();
@@ -483,7 +601,10 @@ async function loadLyrics(track) {
 function renderFocusLyrics() {
   const list = document.getElementById("focusLyricsList");
   if (!list) return;
+  bindManualLyricScroll(list, "focus");
   list.innerHTML = "";
+  const hasTimed = state.lyrics.some(l => l.time_secs !== null);
+  list.classList.toggle("plain-lyrics", state.lyrics.length > 0 && !hasTimed);
   if (!state.lyrics.length) {
     list.innerHTML = `<p class="focus-lyrics-empty">No synced lyrics available for this track.</p>`;
     return;
@@ -492,16 +613,28 @@ function renderFocusLyrics() {
     const p = document.createElement("p");
     p.className = "focus-lyric-line";
     if (idx === state.activeLyricIdx) p.classList.add("active");
+    else if (state.activeLyricIdx >= 0 && idx < state.activeLyricIdx) p.classList.add("past");
     else if (Math.abs(idx - state.activeLyricIdx) === 1) p.classList.add("near");
+    else if (Math.abs(idx - state.activeLyricIdx) === 2) p.classList.add("near-2");
     p.dataset.idx = idx;
     p.textContent = line.text;
     if (line.time_secs !== null) {
       p.onclick = () => {
-        if (Number.isFinite(audio.duration)) audio.currentTime = line.time_secs;
+        if (Number.isFinite(audio.duration)) {
+          lyricScroll.focus.manualUntil = 0;
+          audio.currentTime = line.time_secs;
+          resetSmoothClock();
+          syncActiveLyric(line.time_secs, false);
+          startLyricLoop();
+        }
       };
     }
     list.append(p);
   });
+  if (state.focusMode && state.activeLyricIdx >= 0) {
+    const activeEl = list.querySelector(`.focus-lyric-line[data-idx="${state.activeLyricIdx}"]`);
+    if (activeEl) setLyricScrollTarget("focus", list, activeEl, true);
+  }
 }
 
 async function loadPlaylists() {
@@ -766,24 +899,44 @@ function toggleDrawer(tab) {
 
 function renderDrawer() {
   drawerBody.innerHTML = "";
-  if (state.drawerTab === "lyrics") {
+  const isLyricsTab = state.drawerTab === "lyrics";
+  drawerBody.classList.toggle("lyrics-mode", isLyricsTab);
+  if (isLyricsTab) {
+    bindManualLyricScroll(drawerBody, "drawer");
+    const hasTimed = state.lyrics.some(l => l.time_secs !== null);
+    drawerBody.classList.toggle("plain-lyrics", state.lyrics.length > 0 && !hasTimed);
     if (!state.lyrics.length) {
       drawerBody.innerHTML = `<p style="color:var(--muted);">No synced lyrics found for this track yet.</p>`;
       return;
     }
     state.lyrics.forEach((line, idx) => {
       const p = document.createElement("p");
-      p.className = "lyric-line" + (idx === state.activeLyricIdx ? " active" : "");
+      p.className = "lyric-line";
+      if (idx === state.activeLyricIdx) p.classList.add("active");
+      else if (state.activeLyricIdx >= 0 && idx < state.activeLyricIdx) p.classList.add("past");
+      else if (Math.abs(idx - state.activeLyricIdx) === 1) p.classList.add("near");
       p.dataset.idx = idx;
       p.textContent = line.text;
       if (line.time_secs !== null) {
         p.onclick = () => {
-          if (Number.isFinite(audio.duration)) audio.currentTime = line.time_secs;
+          if (Number.isFinite(audio.duration)) {
+            lyricScroll.drawer.manualUntil = 0;
+            audio.currentTime = line.time_secs;
+            resetSmoothClock();
+            syncActiveLyric(line.time_secs, false);
+            startLyricLoop();
+          }
         };
       }
       drawerBody.append(p);
     });
+    if (state.drawerOpen && state.activeLyricIdx >= 0) {
+      const activeEl = drawerBody.querySelector(`.lyric-line[data-idx="${state.activeLyricIdx}"]`);
+      if (activeEl) setLyricScrollTarget("drawer", drawerBody, activeEl, true);
+    }
+    startLyricLoop();
   } else {
+    drawerBody.classList.remove("plain-lyrics");
     if (!state.queue.length) {
       drawerBody.innerHTML = `<p style="color:var(--muted);">Queue is empty.</p>`;
       return;
@@ -808,21 +961,25 @@ function renderDrawer() {
   }
 }
 
-function syncActiveLyric(posSecs) {
+function syncActiveLyric(posSecs, instantScroll = false) {
   if (!state.lyrics.length) return;
   let active = -1;
   for (let i = 0; i < state.lyrics.length; i++) {
     const t = state.lyrics[i].time_secs;
-    if (t !== null && t <= posSecs + 0.15) active = i;
+    if (t !== null && t <= posSecs + 0.08) active = i;
     else if (t !== null) break;
   }
+
   if (active !== state.activeLyricIdx) {
     state.activeLyricIdx = active;
     if (state.drawerOpen && state.drawerTab === "lyrics") {
       drawerBody.querySelectorAll(".lyric-line").forEach(el => {
-        const isNow = Number(el.dataset.idx) === active;
+        const idx = Number(el.dataset.idx);
+        const isNow = idx === active;
         el.classList.toggle("active", isNow);
-        if (isNow) el.scrollIntoView({ behavior: "smooth", block: "center" });
+        el.classList.toggle("past", active >= 0 && idx < active);
+        el.classList.toggle("near", !isNow && active >= 0 && Math.abs(idx - active) === 1);
+        if (isNow) setLyricScrollTarget("drawer", drawerBody, el, instantScroll);
       });
     }
     const focusList = document.getElementById("focusLyricsList");
@@ -830,10 +987,13 @@ function syncActiveLyric(posSecs) {
       focusList.querySelectorAll(".focus-lyric-line").forEach(el => {
         const idx = Number(el.dataset.idx);
         const isNow = idx === active;
+        const dist = active >= 0 ? Math.abs(idx - active) : 99;
         el.classList.toggle("active", isNow);
-        el.classList.toggle("near", !isNow && Math.abs(idx - active) === 1);
+        el.classList.toggle("past", active >= 0 && idx < active);
+        el.classList.toggle("near", !isNow && dist === 1);
+        el.classList.toggle("near-2", !isNow && dist === 2);
         if (isNow && state.focusMode) {
-          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          setLyricScrollTarget("focus", focusList, el, instantScroll);
         }
       });
     }
@@ -946,8 +1106,10 @@ document.getElementById("playPauseBtn").onclick = () => {
   if (audio.paused) {
     initAudioVisualizer();
     audio.play();
+    resetSmoothClock();
     updatePlayButtons(true);
     startVisualizerLoop();
+    startLyricLoop();
   } else {
     audio.pause();
     updatePlayButtons(false);
@@ -1006,7 +1168,10 @@ function seekFromWave(canvas, clientX) {
   const rect = canvas.getBoundingClientRect();
   const frac = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
   audio.currentTime = frac * audio.duration;
+  resetSmoothClock();
   redrawStaticTimeline();
+  syncActiveLyric(audio.currentTime, false);
+  startLyricLoop();
 }
 
 for (const id of ["eqCanvas", "focusWaveCanvas"]) {
@@ -1061,8 +1226,23 @@ audio.ontimeupdate = () => {
   if (fc) fc.textContent = cur;
   if (fd) fd.textContent = dur;
   if (audio.paused) redrawStaticTimeline();
-  syncActiveLyric(audio.currentTime);
+  syncActiveLyric(audio.currentTime, false);
 };
+
+audio.addEventListener("seeked", () => {
+  resetSmoothClock();
+  syncActiveLyric(audio.currentTime || 0, false);
+  startLyricLoop();
+});
+
+audio.addEventListener("play", () => {
+  resetSmoothClock();
+  startLyricLoop();
+});
+
+audio.addEventListener("pause", () => {
+  resetSmoothClock();
+});
 
 audio.onended = () => {
   if (state.repeat) {
@@ -1112,12 +1292,15 @@ function setFocusMode(enabled) {
   if (!enabled) {
     document.body.classList.remove("reveal-left", "reveal-right", "reveal-bottom");
   } else {
+    lyricScroll.focus.initialized = false;
     renderFocusLyrics();
     if (!state.drawerOpen) {
       state.drawerTab = "queue";
       renderDrawer();
     }
+    syncActiveLyric(audio.currentTime || 0, true);
     startVisualizerLoop();
+    startLyricLoop();
   }
 }
 

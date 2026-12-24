@@ -549,22 +549,46 @@ html, body {
   padding: 16px;
 }
 
+.drawer-body.lyrics-mode {
+  padding: 28% 18px 42% 16px;
+}
+
 .lyric-line {
   font-size: 1.05rem;
   font-weight: 700;
-  line-height: 1.45;
-  color: rgba(255, 255, 255, 0.36);
-  margin: 0 0 14px;
+  line-height: 1.5;
+  color: rgba(255, 255, 255, 0.30);
+  margin: 0 0 16px;
+  padding-left: 2px;
   cursor: pointer;
-  transition: color 0.2s ease, transform 0.2s ease;
+  transform: scale(0.985) translateY(0);
+  transform-origin: left center;
+  will-change: transform, color;
+  transition: color 0.45s cubic-bezier(0.22, 1, 0.36, 1),
+              transform 0.52s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.lyric-line:hover { color: rgba(255, 255, 255, 0.72); }
+.lyric-line.past {
+  color: rgba(255, 255, 255, 0.24);
+}
+
+.lyric-line.near {
+  color: rgba(255, 255, 255, 0.50);
+}
+
+.lyric-line:hover {
+  color: rgba(255, 255, 255, 0.82);
+}
 
 .lyric-line.active {
   color: #ffffff;
-  transform: scale(1.03);
+  transform: scale(1.03) translateY(-1px);
   transform-origin: left center;
+}
+
+.drawer-body.plain-lyrics .lyric-line {
+  color: rgba(255, 255, 255, 0.88);
+  transform: none;
 }
 
 /* BOTTOM SPOTIFY PLAYER BAR */
@@ -1010,7 +1034,7 @@ body.focus-mode .focus-stage {
 .focus-lyrics-list {
   height: 100%;
   overflow-y: auto;
-  padding: 120px 12px 180px 0;
+  padding: 36% 24px 48% 8px;
   scrollbar-width: none;
 }
 
@@ -1021,20 +1045,36 @@ body.focus-mode .focus-stage {
 .focus-lyric-line {
   font-size: 1.75rem;
   font-weight: 800;
-  line-height: 1.38;
+  line-height: 1.42;
   letter-spacing: -0.02em;
-  margin: 0 0 22px;
-  color: rgba(255, 255, 255, 0.30);
-  filter: blur(1.4px);
-  transform: scale(0.97);
+  margin: 0 0 26px;
+  color: rgba(255, 255, 255, 0.26);
+  filter: blur(1.3px);
+  transform: scale(0.965) translateY(0);
   transform-origin: left center;
   cursor: pointer;
-  transition: color 0.26s ease, filter 0.26s ease, transform 0.26s ease;
+  will-change: transform, filter, color;
+  transition: color 0.52s cubic-bezier(0.22, 1, 0.36, 1),
+              filter 0.52s cubic-bezier(0.22, 1, 0.36, 1),
+              transform 0.58s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.focus-lyric-line.past {
+  color: rgba(255, 255, 255, 0.20);
+  filter: blur(1.5px);
+  transform: scale(0.96) translateY(-2px);
+}
+
+.focus-lyric-line.near-2 {
+  color: rgba(255, 255, 255, 0.36);
+  filter: blur(0.85px);
+  transform: scale(0.98);
 }
 
 .focus-lyric-line.near {
-  color: rgba(255, 255, 255, 0.48);
-  filter: blur(0.5px);
+  color: rgba(255, 255, 255, 0.52);
+  filter: blur(0.35px);
+  transform: scale(0.99);
 }
 
 .focus-lyric-line:hover {
@@ -1045,8 +1085,14 @@ body.focus-mode .focus-stage {
 .focus-lyric-line.active {
   color: #ffffff;
   filter: blur(0);
-  transform: scale(1.03);
-  text-shadow: 0 4px 24px rgba(255, 255, 255, 0.22);
+  transform: scale(1.035) translateY(-2px);
+  text-shadow: none;
+}
+
+.focus-lyrics-list.plain-lyrics .focus-lyric-line {
+  color: rgba(255, 255, 255, 0.88);
+  filter: none;
+  transform: none;
 }
 
 .focus-lyrics-empty {
