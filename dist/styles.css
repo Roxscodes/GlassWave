@@ -2142,3 +2142,342 @@ body.has-track.is-playing .np-cover-wrap {
 .player-left.clickable:hover .np-cover {
   transform: scale(1.05);
 }
+
+
+/* ============================================================
+   MOBILE / ANDROID TOUCH-RESPONSIVE LAYOUT (<= 820px)
+   Desktop (> 820px) remains 100% untouched.
+   ============================================================ */
+.mobile-only {
+  display: none !important;
+}
+
+.mobile-drawer-backdrop {
+  display: none;
+}
+
+@media (max-width: 820px) {
+  .mobile-only {
+    display: inline-flex !important;
+  }
+
+  .edge-zone {
+    display: none !important;
+  }
+
+  .mobile-drawer-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 42;
+    background: rgba(4, 6, 12, 0.62);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.24s ease;
+  }
+
+  body.mobile-nav-open .mobile-drawer-backdrop,
+  body.mobile-drawer-open .mobile-drawer-backdrop {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .app-shell {
+    display: flex;
+    flex-direction: column;
+    height: calc(100vh - 118px - env(safe-area-inset-bottom, 0px));
+    padding: calc(8px + env(safe-area-inset-top, 0px)) 8px 4px;
+    gap: 0;
+  }
+
+  .sidebar {
+    position: fixed !important;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: min(82vw, 300px);
+    z-index: 52;
+    border-radius: 0 16px 16px 0 !important;
+    padding: calc(16px + env(safe-area-inset-top, 0px)) 12px calc(16px + env(safe-area-inset-bottom, 0px));
+    background: rgba(14, 17, 24, 0.96) !important;
+    transform: translateX(-105%);
+    transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  body.mobile-nav-open .sidebar {
+    transform: translateX(0) !important;
+  }
+
+  .side-drawer {
+    position: fixed !important;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    width: min(88vw, 340px);
+    z-index: 55;
+    border-radius: 16px 0 0 16px !important;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    background: rgba(14, 17, 24, 0.96) !important;
+  }
+
+  .main-pane {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .top-bar {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 12px;
+  }
+
+  .mobile-menu-btn {
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.08);
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .search-pill {
+    flex: 1 1 200px;
+    min-width: 0;
+  }
+
+  .platform-pills {
+    width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+
+  .platform-pills::-webkit-scrollbar {
+    display: none;
+  }
+
+  .content-area {
+    padding: 14px 12px 24px;
+  }
+
+  .card-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .track-row {
+    grid-template-columns: 24px 42px 1fr auto;
+    gap: 8px;
+    padding: 8px 6px;
+  }
+
+  .track-row > div:nth-child(4),
+  .track-row .track-dur {
+    display: none;
+  }
+
+  .playlist-hero {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 12px;
+  }
+
+  .hero-art {
+    width: 112px;
+    height: 112px;
+  }
+
+  .hero-title {
+    font-size: 1.45rem;
+  }
+
+  .hero-actions {
+    flex-wrap: wrap;
+  }
+
+  .playlist-adder-controls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .player-bar {
+    height: auto;
+    min-height: 106px;
+    margin: 4px 8px calc(8px + env(safe-area-inset-bottom, 0px));
+    padding: 8px 10px;
+    display: grid;
+    grid-template-columns: 1fr auto;
+    grid-template-rows: auto auto;
+    gap: 6px 8px;
+    align-items: center;
+  }
+
+  .player-left {
+    grid-column: 1;
+    grid-row: 1;
+    padding: 2px;
+    margin-left: 0;
+  }
+
+  .np-vinyl-stage {
+    width: 44px;
+    height: 44px;
+  }
+
+  .np-cover-wrap {
+    width: 44px;
+    height: 44px;
+  }
+
+  .np-vinyl-wrap {
+    width: 40px;
+    height: 40px;
+  }
+
+  body.has-track.is-playing .np-vinyl-stage {
+    margin-right: 16px;
+  }
+
+  body.has-track.is-playing .np-vinyl-wrap {
+    transform: translate3d(18px, -50%, 0) scale(1);
+  }
+
+  #npBadge {
+    display: none !important;
+  }
+
+  .player-center {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    max-width: none;
+    gap: 4px;
+  }
+
+  .transport-row {
+    height: auto;
+    justify-content: center;
+  }
+
+  .player-right {
+    grid-column: 2;
+    grid-row: 1;
+    gap: 4px;
+  }
+
+  .player-right .volume-control,
+  .player-right #lyricsToggleBtn span {
+    display: none;
+  }
+
+  .player-right #lyricsToggleBtn {
+    padding: 6px 8px;
+  }
+
+  .wave-canvas {
+    touch-action: none;
+  }
+
+  .focus-stage {
+    padding: calc(56px + env(safe-area-inset-top, 0px)) 16px calc(16px + env(safe-area-inset-bottom, 0px)) !important;
+  }
+
+  .focus-exit-btn {
+    top: calc(12px + env(safe-area-inset-top, 0px));
+    left: 14px;
+  }
+
+  .focus-queue-btn {
+    position: absolute;
+    top: calc(12px + env(safe-area-inset-top, 0px));
+    right: 14px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(15, 18, 26, 0.55);
+    backdrop-filter: blur(16px);
+    color: rgba(255, 255, 255, 0.88);
+    font-size: 0.82rem;
+    font-weight: 700;
+    cursor: pointer;
+    z-index: 20;
+  }
+
+  .focus-grid {
+    grid-template-columns: 1fr !important;
+    grid-template-rows: auto 1fr;
+    gap: 14px;
+    align-items: stretch;
+  }
+
+  .focus-art-col {
+    padding-top: 4px;
+  }
+
+  .focus-vinyl-stage {
+    width: min(176px, 46vw);
+    margin-bottom: 12px;
+  }
+
+  .focus-title {
+    font-size: 1.15rem;
+  }
+
+  .focus-artist {
+    font-size: 0.86rem;
+    margin-top: 3px;
+  }
+
+  .focus-lyrics-col {
+    height: auto;
+    min-height: 150px;
+    max-height: 36vh;
+  }
+
+  .focus-lyrics-list {
+    padding: 26% 6px 36% 6px;
+    text-align: center;
+  }
+
+  .focus-lyric-line {
+    font-size: 1.18rem;
+    margin-bottom: 16px;
+    transform-origin: center center;
+  }
+
+  .focus-dock {
+    padding-top: 4px;
+    gap: 8px;
+  }
+
+  .focus-wave {
+    height: 48px;
+  }
+
+  .focus-controls-row {
+    max-height: 76px !important;
+    opacity: 1 !important;
+    transform: translateY(0) !important;
+    pointer-events: auto !important;
+    grid-template-columns: auto 1fr auto;
+    gap: 6px;
+  }
+
+  .focus-vol-wrap {
+    display: none;
+  }
+
+  .focus-add-pl-btn span {
+    display: none;
+  }
+
+  .focus-add-pl-btn {
+    padding: 8px;
+  }
+}

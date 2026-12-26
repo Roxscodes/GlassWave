@@ -1,0 +1,98 @@
+name: Build GlassWave Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platforms;android-34
+            build-tools;34.0.0
+            ndk;27.2.12479018
+
+      - name: Export Android environment variables
+        run: |
+          echo "ANDROID_HOME=${ANDROID_SDK_ROOT}" >> $GITHUB_ENV
+          echo "NDK_HOME=${ANDROID_SDK_ROOT}/ndk/27.2.12479018" >> $GITHUB_ENV
+
+      - name: Install Rust stable + Android ARM64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install Tauri CLI v2
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Initialize Tauri Android project
+        run: cargo tauri android init --ci
+
+      - name: Allow localhost cleartext audio & OAuth proxy in AndroidManifest
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          txt = manifest.read_text(encoding="utf-8")
+          if 'android:usesCleartextTraffic="true"' not in txt:
+              txt = txt.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+              manifest.write_text(txt, encoding="utf-8")
+          print(manifest.read_text(encoding="utf-8"))
+          PY
+
+      - name: Build Android ARM64 APK
+        run: cargo tauri android build --apk --target aarch64
+
+      - name: Align and sign APK for direct phone install
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="${ANDROID_SDK_ROOT}/build-tools/34.0.0"
+          RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | head -n 1)
+          echo "Found raw APK: ${RAW_APK}"
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > release.jks
+            KS_PASS="${ANDROID_KEYSTORE_PASS}"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS}"
+            KEY_PASS="${ANDROID_KEY_PASS}"
+          else
+            keytool -genkeypair -v               -keystore release.jks               -storepass glasswave123               -keypass glasswave123               -alias glasswave               -keyalg RSA -keysize 2048 -validity 10000               -dname "CN=GlassWave, OU=App, O=GlassWave, L=Unknown, ST=Unknown, C=US"
+            KS_PASS="glasswave123"
+            KEY_ALIAS="glasswave"
+            KEY_PASS="glasswave123"
+          fi
+
+          "${BUILD_TOOLS}/zipalign" -f -p 4 "${RAW_APK}" GlassWave-aligned.apk
+          "${BUILD_TOOLS}/apksigner" sign             --ks release.jks             --ks-pass "pass:${KS_PASS}"             --ks-key-alias "${KEY_ALIAS}"             --key-pass "pass:${KEY_PASS}"             --out GlassWave-Android-arm64.apk             GlassWave-aligned.apk
+          "${BUILD_TOOLS}/apksigner" verify GlassWave-Android-arm64.apk
+          ls -lh GlassWave-Android-arm64.apk
+
+      - name: Upload Signed Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: GlassWave-Android-APK
+          path: GlassWave-Android-arm64.apk

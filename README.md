@@ -67,3 +67,13 @@ Built with **Rust + Tauri 2** (no `node_modules` required).
    cargo tauri build
    ```
    Installers are output to `src-tauri/target/release/bundle/nsis/` and `src-tauri/target/release/bundle/msi/`.
+
+---
+
+## Android APK Build (GitHub Actions)
+
+GlassWave also builds as a native **Android ARM64 APK** (no Android Studio needed locally):
+
+1. Open the **Actions** tab on GitHub → **Build GlassWave Android APK** → **Run workflow**.
+2. Wait ~6–10 minutes for the cloud build to finish, then download **`GlassWave-Android-APK`** from the run's Artifacts.
+3. Unzip and transfer **`GlassWave-Android-arm64.apk`** to your Android phone, tap to install (allow *Install unknown apps* if prompted), and sign in with the same Google account to sync your playlists live with Windows and Web.

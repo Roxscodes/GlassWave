@@ -1079,6 +1079,22 @@ function updateNowPlayingUI(track) {
 
   triggerCoverPop("npVinylStage");
   triggerCoverPop("focusVinylStage");
+  updateMediaSessionMetadata(track);
+}
+
+function updateMediaSessionMetadata(track) {
+  if (!("mediaSession" in navigator) || !track) return;
+  try {
+    const artwork = track.thumbnail_url
+      ? [{ src: track.thumbnail_url, sizes: "512x512", type: "image/jpeg" }]
+      : [];
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: track.title || "GlassWave",
+      artist: track.artist || "",
+      album: "GlassWave",
+      artwork,
+    });
+  } catch {}
 }
 
 function updatePlayButtons(isPlaying) {
@@ -1088,6 +1104,11 @@ function updatePlayButtons(isPlaying) {
   document.getElementById("pauseIcon").classList.toggle("hidden", !playing);
   document.getElementById("focusPlayIcon")?.classList.toggle("hidden", playing);
   document.getElementById("focusPauseIcon")?.classList.toggle("hidden", !playing);
+  if ("mediaSession" in navigator) {
+    try {
+      navigator.mediaSession.playbackState = playing ? "playing" : "paused";
+    } catch {}
+  }
 }
 
 async function loadLyrics(track) {
@@ -2228,6 +2249,12 @@ for (const id of ["eqCanvas", "focusWaveCanvas"]) {
     scrubState.canvas = c;
     previewScrub(c, e.clientX);
   });
+  c.addEventListener("touchstart", (e) => {
+    if (!e.touches.length) return;
+    if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
+    scrubState.canvas = c;
+    previewScrub(c, e.touches[0].clientX);
+  }, { passive: true });
   c.addEventListener("dblclick", () => {
     wavePalette = wavePalette === "prism" ? "emerald" : "prism";
     redrawStaticTimeline();
@@ -2236,7 +2263,15 @@ for (const id of ["eqCanvas", "focusWaveCanvas"]) {
 window.addEventListener("mousemove", (e) => {
   if (scrubState.canvas) previewScrub(scrubState.canvas, e.clientX);
 });
+window.addEventListener("touchmove", (e) => {
+  if (scrubState.canvas && e.touches.length) {
+    e.preventDefault();
+    previewScrub(scrubState.canvas, e.touches[0].clientX);
+  }
+}, { passive: false });
 window.addEventListener("mouseup", finishWaveScrub);
+window.addEventListener("touchend", finishWaveScrub);
+window.addEventListener("touchcancel", finishWaveScrub);
 window.addEventListener("blur", finishWaveScrub);
 
 function syncVolume(val) {
@@ -2617,3 +2652,68 @@ document.querySelectorAll(".nav-btn").forEach(btn => {
     if (state.focusMode) setFocusMode(false);
   });
 });
+
+
+// ============================================================
+// MOBILE NAVIGATION DRAWER & ANDROID MEDIA SESSION CONTROLS
+// ============================================================
+function closeMobileOverlays() {
+  document.body.classList.remove("mobile-nav-open", "mobile-drawer-open");
+  if (window.innerWidth <= 820 && state.drawerOpen) {
+    state.drawerOpen = false;
+    sideDrawer?.classList.add("hidden");
+  }
+}
+
+document.getElementById("mobileMenuBtn")?.addEventListener("click", () => {
+  const next = !document.body.classList.contains("mobile-nav-open");
+  document.body.classList.toggle("mobile-nav-open", next);
+  if (next) document.body.classList.remove("mobile-drawer-open");
+});
+
+document.getElementById("mobileDrawerBackdrop")?.addEventListener("click", closeMobileOverlays);
+
+document.getElementById("focusQueueBtn")?.addEventListener("click", () => {
+  state.drawerTab = "queue";
+  state.drawerOpen = true;
+  sideDrawer?.classList.remove("hidden");
+  renderDrawer();
+  document.body.classList.add("mobile-drawer-open");
+});
+
+document.querySelectorAll(".nav-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.body.classList.remove("mobile-nav-open");
+  });
+});
+
+document.getElementById("playlistList")?.addEventListener("click", (e) => {
+  if (e.target.closest(".playlist-row")) {
+    document.body.classList.remove("mobile-nav-open");
+  }
+});
+
+document.getElementById("closeDrawerBtn")?.addEventListener("click", () => {
+  document.body.classList.remove("mobile-drawer-open");
+});
+
+if ("mediaSession" in navigator) {
+  const safeHandler = (action, fn) => {
+    try {
+      navigator.mediaSession.setActionHandler(action, fn);
+    } catch {}
+  };
+  safeHandler("play", () => {
+    if (audio.paused) document.getElementById("playPauseBtn")?.click();
+  });
+  safeHandler("pause", () => {
+    if (!audio.paused) document.getElementById("playPauseBtn")?.click();
+  });
+  safeHandler("previoustrack", () => document.getElementById("prevBtn")?.click());
+  safeHandler("nexttrack", () => document.getElementById("nextBtn")?.click());
+  safeHandler("seekto", (details) => {
+    if (details && Number.isFinite(details.seekTime)) {
+      commitSeek(details.seekTime);
+    }
+  });
+}

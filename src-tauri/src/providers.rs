@@ -1,12 +1,16 @@
 use crate::models::Track;
 use serde::Deserialize;
 use std::collections::HashMap;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::fs;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::process::Command;
 use std::thread;
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Debug, Deserialize)]
 struct YtDlpEntry {
     id: Option<String>,
@@ -24,6 +28,7 @@ struct YtDlpEntry {
     formats: Option<Vec<serde_json::Value>>,
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Debug, Deserialize)]
 struct YtDlpThumb {
     url: String,
@@ -42,14 +47,17 @@ pub struct ResolvedAudio {
     pub video: Option<ResolvedVideo>,
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn ytdlp_filename() -> &'static str {
     "yt-dlp.exe"
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn ytdlp_download_url() -> &'static str {
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn ensure_ytdlp(bin_dir: &Path) -> Result<PathBuf, String> {
     let target = bin_dir.join(ytdlp_filename());
     if target.exists() {
@@ -81,6 +89,12 @@ pub fn ensure_ytdlp(bin_dir: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[allow(dead_code)]
+pub fn ensure_ytdlp(_bin_dir: &Path) -> Result<PathBuf, String> {
+    Ok(PathBuf::new())
+}
+
 /// Ultra-fast online search:
 /// - YouTube & Bandcamp use direct pure-Rust HTTP (~200-350ms, zero yt-dlp startup delay).
 /// - SoundCloud tab & direct URLs use yt-dlp.
@@ -96,8 +110,16 @@ pub fn search_remote(
     }
 
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let ytdlp_path = ensure_ytdlp(bin_dir)?;
-        return resolve_url(trimmed, &ytdlp_path);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let _ = bin_dir;
+            return resolve_url_mobile(trimmed);
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let ytdlp_path = ensure_ytdlp(bin_dir)?;
+            return resolve_url(trimmed, &ytdlp_path);
+        }
     }
 
     match platform.to_ascii_lowercase().as_str() {
@@ -105,12 +127,28 @@ pub fn search_remote(
             if let Ok(tracks) = search_youtube_fast(trimmed, limit) {
                 return Ok(tracks);
             }
-            let ytdlp_path = ensure_ytdlp(bin_dir)?;
-            ytdlp_search(&ytdlp_path, "youtube", trimmed, limit)
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let ytdlp_path = ensure_ytdlp(bin_dir)?;
+                return ytdlp_search(&ytdlp_path, "youtube", trimmed, limit);
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                let _ = bin_dir;
+                Err("YouTube search failed. Please check your internet connection.".to_string())
+            }
         }
         "soundcloud" => {
-            let ytdlp_path = ensure_ytdlp(bin_dir)?;
-            ytdlp_search(&ytdlp_path, "soundcloud", trimmed, limit)
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let ytdlp_path = ensure_ytdlp(bin_dir)?;
+                ytdlp_search(&ytdlp_path, "soundcloud", trimmed, limit)
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                let _ = bin_dir;
+                search_audius(trimmed, limit)
+            }
         }
         "bandcamp" => search_bandcamp(trimmed, limit),
         _ => {
@@ -128,6 +166,7 @@ pub fn search_remote(
             if let Ok(mut bc) = h_bc.join() {
                 results.append(&mut bc);
             }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if results.is_empty() {
                 if let Ok(ytdlp_path) = ensure_ytdlp(bin_dir) {
                     if let Ok(mut fallback) = ytdlp_search(&ytdlp_path, "youtube", trimmed, limit) {
@@ -312,55 +351,65 @@ pub fn resolve_stream_url(source_url: &str, bin_dir: &Path) -> Result<ResolvedAu
         trimmed.to_string()
     };
 
-    let ytdlp_path = ensure_ytdlp(bin_dir)?;
-    let stdout = run_ytdlp(
-        &ytdlp_path,
-        &[
-            "-f",
-            "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio[ext=mp3]/bestaudio/best",
-            "--no-playlist",
-            "--no-warnings",
-            "-j",
-            &normalized_url,
-        ],
-    )?;
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = bin_dir;
+        return resolve_stream_mobile(&normalized_url);
+    }
 
-    let first_line = stdout
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .ok_or_else(|| "Audio engine returned empty metadata".to_string())?;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let ytdlp_path = ensure_ytdlp(bin_dir)?;
+        let stdout = run_ytdlp(
+            &ytdlp_path,
+            &[
+                "-f",
+                "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio[ext=mp3]/bestaudio/best",
+                "--no-playlist",
+                "--no-warnings",
+                "-j",
+                &normalized_url,
+            ],
+        )?;
 
-    let entry: YtDlpEntry = serde_json::from_str(first_line)
-        .map_err(|e| format!("Failed to parse audio metadata: {e}"))?;
+        let first_line = stdout
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .ok_or_else(|| "Audio engine returned empty metadata".to_string())?;
 
-    let stream_url = entry
-        .url
-        .ok_or_else(|| "No playable audio stream found".to_string())?;
+        let entry: YtDlpEntry = serde_json::from_str(first_line)
+            .map_err(|e| format!("Failed to parse audio metadata: {e}"))?;
 
-    let content_type = entry.ext.as_deref().map(|ext| match ext {
-        "m4a" | "mp4" => "audio/mp4".to_string(),
-        "webm" => "audio/webm".to_string(),
-        "mp3" => "audio/mpeg".to_string(),
-        "ogg" | "opus" => "audio/ogg".to_string(),
-        _ => "audio/mp4".to_string(),
-    });
+        let stream_url = entry
+            .url
+            .ok_or_else(|| "No playable audio stream found".to_string())?;
 
-    let audio_headers = entry.http_headers.unwrap_or_default();
-    let video = entry
-        .formats
-        .as_deref()
-        .and_then(|fmts| pick_background_video(fmts, &audio_headers));
+        let content_type = entry.ext.as_deref().map(|ext| match ext {
+            "m4a" | "mp4" => "audio/mp4".to_string(),
+            "webm" => "audio/webm".to_string(),
+            "mp3" => "audio/mpeg".to_string(),
+            "ogg" | "opus" => "audio/ogg".to_string(),
+            _ => "audio/mp4".to_string(),
+        });
 
-    Ok(ResolvedAudio {
-        stream_url,
-        content_type,
-        http_headers: audio_headers,
-        video,
-    })
+        let audio_headers = entry.http_headers.unwrap_or_default();
+        let video = entry
+            .formats
+            .as_deref()
+            .and_then(|fmts| pick_background_video(fmts, &audio_headers));
+
+        Ok(ResolvedAudio {
+            stream_url,
+            content_type,
+            http_headers: audio_headers,
+            video,
+        })
+    }
 }
 
 /// Picks a lightweight direct HTTPS video stream (preferring ~480p H.264 MP4 or VP9 WebM)
 /// from yt-dlp's already-fetched format list for Focus Mode's blurred background video.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn pick_background_video(
     formats: &[serde_json::Value],
     fallback_headers: &HashMap<String, String>,
@@ -468,6 +517,7 @@ fn pick_background_video(
     best_video
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn ytdlp_search(
     ytdlp_path: &Path,
     platform: &str,
@@ -493,6 +543,7 @@ fn ytdlp_search(
     Ok(parse_ytdlp_lines(&stdout, platform))
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn resolve_url(url: &str, ytdlp_path: &Path) -> Result<Vec<Track>, String> {
     let lower = url.to_ascii_lowercase();
     let platform = if lower.contains("youtube.com") || lower.contains("youtu.be") {
@@ -518,12 +569,14 @@ pub fn resolve_url(url: &str, ytdlp_path: &Path) -> Result<Vec<Track>, String> {
     Ok(parse_ytdlp_lines(&stdout, platform))
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn scan_local_folder(root: &Path) -> Vec<Track> {
     let mut tracks = Vec::new();
     collect_audio_files(root, &mut tracks);
     tracks
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn collect_audio_files(dir: &Path, out: &mut Vec<Track>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -569,6 +622,7 @@ fn collect_audio_files(dir: &Path, out: &mut Vec<Track>) {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn run_ytdlp(ytdlp_path: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new(ytdlp_path);
     cmd.args(args);
@@ -590,6 +644,7 @@ fn run_ytdlp(ytdlp_path: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn parse_ytdlp_lines(stdout: &str, platform: &str) -> Vec<Track> {
     let mut tracks = Vec::new();
     for line in stdout.lines() {
@@ -760,4 +815,461 @@ fn decode_html(input: &str) -> String {
         .replace("&#39;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
+}
+
+// ============================================================================
+// PURE-RUST ANDROID / MOBILE STREAM RESOLVER (Zero yt-dlp binary needed)
+// ============================================================================
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn generate_cpn() -> String {
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let mut out = String::with_capacity(16);
+    for _ in 0..16 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let idx = ((seed >> 33) as usize) % CHARS.len();
+        out.push(CHARS[idx] as char);
+    }
+    out
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn extract_youtube_id(input: &str) -> Option<String> {
+    let s = input.trim();
+    if s.len() == 11
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Some(s.to_string());
+    }
+    for prefix in ["youtube://", "youtube:", "yt://", "yt:"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let id = rest.trim_matches('/').split(['?', '&', '/']).next().unwrap_or("");
+            if id.len() >= 6 && id.len() <= 20 {
+                return Some(id.to_string());
+            }
+        }
+    }
+    if let Some((_, after)) = s.split_once("v=") {
+        let id = after.split(['&', '#', '/']).next().unwrap_or("");
+        if id.len() >= 6 && id.len() <= 20 {
+            return Some(id.to_string());
+        }
+    }
+    for marker in ["youtu.be/", "/shorts/", "/embed/", "/live/"] {
+        if let Some((_, after)) = s.split_once(marker) {
+            let id = after.split(['?', '&', '#', '/']).next().unwrap_or("");
+            if id.len() >= 6 && id.len() <= 20 {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn append_cpn(url: &str, cpn: &str) -> String {
+    if url.contains("cpn=") {
+        url.to_string()
+    } else if url.contains('?') {
+        format!("{url}&cpn={cpn}")
+    } else {
+        format!("{url}?cpn={cpn}")
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn fetch_innertube_player(video_id: &str) -> Result<(serde_json::Value, String, String), String> {
+    let cpn = generate_cpn();
+    let clients: [(&str, serde_json::Value, &str); 3] = [
+        (
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
+            serde_json::json!({
+                "videoId": video_id,
+                "cpn": cpn,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+                "context": {
+                    "client": {
+                        "clientName": "VISIONOS",
+                        "clientVersion": "1.02",
+                        "osName": "visionOS",
+                        "osVersion": "2.0",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                }
+            }),
+            "com.google.ios.youtube/21.03.2 (RealityDevice14,1; U; CPU visionOS 2_0 like Mac OS X;)",
+        ),
+        (
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
+            serde_json::json!({
+                "videoId": video_id,
+                "cpn": cpn,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+                "context": {
+                    "client": {
+                        "clientName": "IOS",
+                        "clientVersion": "21.03.2",
+                        "deviceMake": "Apple",
+                        "deviceModel": "iPhone16,2",
+                        "osName": "iPhone",
+                        "osVersion": "18.7.2",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                }
+            }),
+            "com.google.ios.youtube/21.03.2 (iPhone16,2; U; CPU iOS 18_7_2 like Mac OS X;)",
+        ),
+        (
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            serde_json::json!({
+                "videoId": video_id,
+                "cpn": cpn,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID_VR",
+                        "clientVersion": "1.56.21",
+                        "deviceMake": "Oculus",
+                        "deviceModel": "Quest 3",
+                        "osName": "Android",
+                        "osVersion": "12L",
+                        "androidSdkVersion": 32,
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                }
+            }),
+            "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        ),
+    ];
+
+    let mut errors: Vec<String> = Vec::new();
+    for (endpoint, body, ua) in clients {
+        let resp = ureq::post(endpoint)
+            .set("User-Agent", ua)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json")
+            .send_json(body);
+
+        let Ok(r) = resp else {
+            errors.push("network error".to_string());
+            continue;
+        };
+        let Ok(json) = r.into_json::<serde_json::Value>() else {
+            errors.push("invalid json".to_string());
+            continue;
+        };
+
+        let status = json
+            .pointer("/playabilityStatus/status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let has_formats = json
+            .pointer("/streamingData/adaptiveFormats")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().any(|f| f.get("url").and_then(|u| u.as_str()).is_some()))
+            .unwrap_or(false)
+            || json
+                .pointer("/streamingData/formats")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().any(|f| f.get("url").and_then(|u| u.as_str()).is_some()))
+                .unwrap_or(false);
+
+        if status == "OK" && has_formats {
+            return Ok((json, cpn, ua.to_string()));
+        }
+        let reason = json
+            .pointer("/playabilityStatus/reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or(status);
+        errors.push(reason.to_string());
+    }
+
+    Err(format!(
+        "Could not resolve YouTube stream on mobile ({})",
+        errors.join("; ")
+    ))
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn resolve_youtube_mobile(video_id: &str) -> Result<ResolvedAudio, String> {
+    let (json, cpn, ua) = fetch_innertube_player(video_id)?;
+
+    let mut all_formats: Vec<&serde_json::Value> = Vec::new();
+    if let Some(arr) = json.pointer("/streamingData/adaptiveFormats").and_then(|v| v.as_array()) {
+        all_formats.extend(arr.iter());
+    }
+    if let Some(arr) = json.pointer("/streamingData/formats").and_then(|v| v.as_array()) {
+        all_formats.extend(arr.iter());
+    }
+
+    let mut best_audio_score: i64 = -1;
+    let mut best_audio: Option<(String, String)> = None;
+    let mut best_video_score: i32 = -1;
+    let mut best_video: Option<(String, String)> = None;
+
+    for fmt in all_formats {
+        let Some(raw_url) = fmt.get("url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !(raw_url.starts_with("http://") || raw_url.starts_with("https://")) {
+            continue;
+        }
+        let mime_raw = fmt
+            .get("mimeType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let base_mime = mime_raw.split(';').next().unwrap_or("").trim().to_string();
+
+        if base_mime.starts_with("audio/") {
+            let bitrate = fmt
+                .get("bitrate")
+                .or_else(|| fmt.get("averageBitrate"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let is_original = fmt
+                .pointer("/audioTrack/audioIsDefault")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let is_drc = fmt
+                .get("audioQuality")
+                .and_then(|v| v.as_str())
+                .map(|q| q.to_ascii_lowercase().contains("drc"))
+                .unwrap_or(false);
+
+            let mut score = bitrate;
+            if is_original {
+                score += 10_000_000;
+            }
+            if !is_drc {
+                score += 1_000_000;
+            }
+            if base_mime == "audio/mp4" {
+                score += 500_000;
+            } else if base_mime == "audio/webm" {
+                score += 450_000;
+            }
+            if score > best_audio_score {
+                best_audio_score = score;
+                best_audio = Some((append_cpn(raw_url, &cpn), base_mime));
+            }
+        } else if base_mime.starts_with("video/") {
+            let height = fmt
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
+            let mut vscore: i32 = match height {
+                340..=540 => 115,
+                240..=339 => 90,
+                541..=720 => 82,
+                1..=239 => 40,
+                _ => 10,
+            };
+            if base_mime == "video/mp4" && mime_raw.contains("avc1") {
+                vscore += 45;
+            } else if base_mime == "video/webm" && mime_raw.contains("vp9") {
+                vscore += 30;
+            } else if base_mime == "video/mp4" {
+                vscore += 20;
+            }
+            if vscore > best_video_score {
+                best_video_score = vscore;
+                best_video = Some((append_cpn(raw_url, &cpn), base_mime));
+            }
+        }
+    }
+
+    if best_audio.is_none() {
+        if let Some(arr) = json.pointer("/streamingData/formats").and_then(|v| v.as_array()) {
+            for fmt in arr {
+                if let Some(raw_url) = fmt.get("url").and_then(|v| v.as_str()) {
+                    best_audio = Some((append_cpn(raw_url, &cpn), "video/mp4".to_string()));
+                    break;
+                }
+            }
+        }
+    }
+
+    let (stream_url, content_type) =
+        best_audio.ok_or_else(|| "No playable audio format returned by YouTube".to_string())?;
+
+    let mut headers = HashMap::new();
+    headers.insert("User-Agent".to_string(), ua.clone());
+
+    let video = best_video.map(|(vurl, vmime)| {
+        let mut vhdr = HashMap::new();
+        vhdr.insert("User-Agent".to_string(), ua);
+        ResolvedVideo {
+            stream_url: vurl,
+            content_type: Some(vmime),
+            http_headers: vhdr,
+        }
+    });
+
+    Ok(ResolvedAudio {
+        stream_url,
+        content_type: Some(content_type),
+        http_headers: headers,
+        video,
+    })
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn resolve_bandcamp_mobile(url: &str) -> Result<ResolvedAudio, String> {
+    let html = ureq::get(url)
+        .set("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36")
+        .call()
+        .map_err(|e| format!("Bandcamp fetch failed: {e}"))?
+        .into_string()
+        .map_err(|e| format!("Bandcamp read failed: {e}"))?;
+
+    let tralbum_raw = extract_between(&html, "data-tralbum=\"", "\"")
+        .ok_or_else(|| "No Bandcamp stream metadata found on page".to_string())?;
+    let tralbum_json = decode_html(tralbum_raw);
+    let val: serde_json::Value = serde_json::from_str(&tralbum_json)
+        .map_err(|e| format!("Invalid Bandcamp metadata: {e}"))?;
+
+    let stream_url = val
+        .pointer("/trackinfo/0/file/mp3-128")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "This Bandcamp track does not expose a free stream".to_string())?
+        .to_string();
+
+    let mut headers = HashMap::new();
+    headers.insert("User-Agent".to_string(), "GlassWave/0.1".to_string());
+    Ok(ResolvedAudio {
+        stream_url,
+        content_type: Some("audio/mpeg".to_string()),
+        http_headers: headers,
+        video: None,
+    })
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn resolve_stream_mobile(url: &str) -> Result<ResolvedAudio, String> {
+    if let Some(vid) = extract_youtube_id(url) {
+        return resolve_youtube_mobile(&vid);
+    }
+    if url.to_ascii_lowercase().contains("bandcamp.com") {
+        return resolve_bandcamp_mobile(url);
+    }
+    Err("On Android, GlassWave streams YouTube, Audius, and Bandcamp tracks.".to_string())
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn search_audius(query: &str, limit: usize) -> Result<Vec<Track>, String> {
+    let url = format!(
+        "https://api.audius.co/v1/tracks/search?query={}&app_name=GlassWave",
+        urlencoding::encode(query)
+    );
+    let resp: serde_json::Value = ureq::get(&url)
+        .set("User-Agent", "GlassWave/0.1")
+        .call()
+        .map_err(|e| format!("Audius search failed: {e}"))?
+        .into_json()
+        .map_err(|e| format!("Audius JSON error: {e}"))?;
+
+    let mut out = Vec::new();
+    if let Some(arr) = resp.get("data").and_then(|v| v.as_array()) {
+        for item in arr.iter().take(limit) {
+            let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let title = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Untitled")
+                .to_string();
+            let artist = item
+                .pointer("/user/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Audius Artist")
+                .to_string();
+            let duration_secs = item.get("duration").and_then(|v| v.as_u64());
+            let thumbnail_url = item
+                .pointer("/artwork/480x480")
+                .or_else(|| item.pointer("/artwork/150x150"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            out.push(Track {
+                source_id: format!("audius://{id}"),
+                platform: "audius".into(),
+                title,
+                artist,
+                duration_secs,
+                thumbnail_url,
+                local_path: None,
+                video_id: None,
+                audius_id: Some(id.to_string()),
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn resolve_url_mobile(url: &str) -> Result<Vec<Track>, String> {
+    if let Some(vid) = extract_youtube_id(url) {
+        let (json, _, _) = fetch_innertube_player(&vid)?;
+        let title = json
+            .pointer("/videoDetails/title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("YouTube Track")
+            .to_string();
+        let artist = json
+            .pointer("/videoDetails/author")
+            .and_then(|v| v.as_str())
+            .unwrap_or("YouTube")
+            .to_string();
+        let duration_secs = json
+            .pointer("/videoDetails/lengthSeconds")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<u64>().ok());
+        return Ok(vec![Track {
+            source_id: format!("https://www.youtube.com/watch?v={vid}"),
+            platform: "youtube".into(),
+            title,
+            artist,
+            duration_secs,
+            thumbnail_url: Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
+            local_path: None,
+            video_id: Some(vid),
+            audius_id: None,
+        }]);
+    }
+    if url.to_ascii_lowercase().contains("bandcamp.com") {
+        let html = ureq::get(url)
+            .set("User-Agent", "GlassWave/0.1")
+            .call()
+            .map_err(|e| format!("Bandcamp link error: {e}"))?
+            .into_string()
+            .map_err(|e| format!("Bandcamp read error: {e}"))?;
+        let title = extract_between(&html, "property=\"og:title\" content=\"", "\"")
+            .map(|s| decode_html(s))
+            .unwrap_or_else(|| "Bandcamp Track".to_string());
+        let thumb = extract_between(&html, "property=\"og:image\" content=\"", "\"")
+            .map(|s| s.to_string());
+        return Ok(vec![Track {
+            source_id: url.to_string(),
+            platform: "bandcamp".into(),
+            title,
+            artist: "Bandcamp".into(),
+            duration_secs: None,
+            thumbnail_url: thumb,
+            local_path: None,
+            video_id: None,
+            audius_id: None,
+        }]);
+    }
+    Err("Paste a YouTube or Bandcamp track link to play on Android.".to_string())
 }
