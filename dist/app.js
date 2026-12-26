@@ -26,6 +26,8 @@ const sideDrawer = document.getElementById("sideDrawer");
 const drawerBody = document.getElementById("drawerBody");
 const toastEl = document.getElementById("toast");
 const ambientBg = document.getElementById("ambientBg");
+const focusVideoBackdrop = document.getElementById("focusVideoBackdrop");
+const focusBgVideo = document.getElementById("focusBgVideo");
 
 // Web Audio API real-time FFT analyzer — Pure Smooth Liquid Wave Timeline (NO vertical bars)
 let audioCtx = null;
@@ -37,6 +39,86 @@ let smoothedSpec = new Float32Array(SPEC_POINTS);
 let rafId = null;
 let wavePalette = "prism"; // double-click wave to toggle "prism" (cyan/violet) or "emerald" (mint/cyan)
 let playRequestId = 0;
+let currentVideoUrl = null;
+let loadedVideoUrl = null;
+
+function clearFocusVideo() {
+  currentVideoUrl = null;
+  loadedVideoUrl = null;
+  focusVideoBackdrop?.classList.remove("ready");
+  if (focusBgVideo) {
+    focusBgVideo.pause();
+    if (focusBgVideo.getAttribute("src")) {
+      focusBgVideo.removeAttribute("src");
+      focusBgVideo.load();
+    }
+  }
+}
+
+function syncFocusVideoTime(targetSec, force = false) {
+  if (!focusBgVideo || !state.focusMode || !loadedVideoUrl) return;
+  if (!Number.isFinite(targetSec) || targetSec < 0) return;
+  if (focusBgVideo.readyState < 1) return;
+  const maxDur = Number.isFinite(focusBgVideo.duration) && focusBgVideo.duration > 0
+    ? Math.max(0, focusBgVideo.duration - 0.1)
+    : targetSec;
+  const clamped = Math.min(targetSec, maxDur);
+  if (force || Math.abs((focusBgVideo.currentTime || 0) - clamped) > 0.65) {
+    try {
+      focusBgVideo.currentTime = clamped;
+    } catch {}
+  }
+}
+
+function updateFocusVideoPlayback() {
+  if (!focusBgVideo) return;
+  if (!state.focusMode || !currentVideoUrl) {
+    focusBgVideo.pause();
+    if (!currentVideoUrl) focusVideoBackdrop?.classList.remove("ready");
+    return;
+  }
+
+  if (loadedVideoUrl !== currentVideoUrl) {
+    loadedVideoUrl = currentVideoUrl;
+    focusVideoBackdrop?.classList.remove("ready");
+    focusBgVideo.muted = true;
+    focusBgVideo.src = currentVideoUrl;
+    focusBgVideo.load();
+    return;
+  }
+
+  syncFocusVideoTime(getDisplayTime(), false);
+  if (!audio.paused && pendingSeekTime === null) {
+    if (focusBgVideo.paused) {
+      focusBgVideo.play().catch(() => {});
+    }
+  } else {
+    focusBgVideo.pause();
+  }
+}
+
+if (focusBgVideo) {
+  focusBgVideo.addEventListener("loadedmetadata", () => {
+    if (!state.focusMode || !loadedVideoUrl) return;
+    syncFocusVideoTime(getDisplayTime(), true);
+  });
+  focusBgVideo.addEventListener("loadeddata", () => {
+    if (!state.focusMode || !loadedVideoUrl) return;
+    syncFocusVideoTime(getDisplayTime(), true);
+    if (!audio.paused && pendingSeekTime === null) {
+      focusBgVideo.play().catch(() => {});
+    }
+    focusVideoBackdrop?.classList.add("ready");
+  });
+  focusBgVideo.addEventListener("playing", () => {
+    if (state.focusMode && loadedVideoUrl) {
+      focusVideoBackdrop?.classList.add("ready");
+    }
+  });
+  focusBgVideo.addEventListener("error", () => {
+    focusVideoBackdrop?.classList.remove("ready");
+  });
+}
 let lyricRafId = null;
 let lastLyricFrameTime = 0;
 const smoothClock = { audioTime: 0, perfTime: 0 };
@@ -96,14 +178,18 @@ function finishPendingSeek() {
   }
   syncActiveLyric(pos, false);
   redrawStaticTimeline();
+  syncFocusVideoTime(pos, true);
   if (shouldPlay && audio.src) {
     audio.play().then(() => {
       updatePlayButtons(true);
       startVisualizerLoop();
       startLyricLoop();
+      updateFocusVideoPlayback();
     }).catch(() => {
       updatePlayButtons(false);
     });
+  } else {
+    updateFocusVideoPlayback();
   }
 }
 
@@ -122,6 +208,7 @@ function commitSeek(targetSec) {
   if (shouldResume && !audio.paused) {
     audio.pause();
   }
+  focusBgVideo?.pause();
 
   updateTimeLabels(clamped, audio.duration);
   redrawStaticTimeline();
@@ -606,6 +693,7 @@ async function startCurrentTrack() {
 
   const myReq = ++playRequestId;
   cancelPendingSeek();
+  clearFocusVideo();
   audio.pause();
   updateNowPlayingUI(track);
   loadLyrics(track);
@@ -622,6 +710,7 @@ async function startCurrentTrack() {
       return;
     }
     initAudioVisualizer();
+    currentVideoUrl = ready.video_url || null;
     audio.src = ready.stream_url;
     await audio.play();
     clearTimeout(loadingToastTimer);
@@ -631,6 +720,7 @@ async function startCurrentTrack() {
     updatePlayButtons(true);
     startVisualizerLoop();
     startLyricLoop();
+    updateFocusVideoPlayback();
     prefetchQueueNeighbors();
     refreshHomeData();
     if (state.drawerOpen && state.drawerTab === "queue") renderDrawer();
@@ -1350,6 +1440,9 @@ audio.ontimeupdate = () => {
   updateTimeLabels(audio.currentTime, audio.duration);
   if (audio.paused) redrawStaticTimeline();
   syncActiveLyric(audio.currentTime, false);
+  if (state.focusMode && focusBgVideo && loadedVideoUrl && !focusBgVideo.paused && !focusBgVideo.seeking) {
+    syncFocusVideoTime(audio.currentTime, false);
+  }
 };
 
 audio.addEventListener("seeked", () => {
@@ -1358,6 +1451,7 @@ audio.addEventListener("seeked", () => {
   } else {
     resetSmoothClock();
     syncActiveLyric(audio.currentTime || 0, false);
+    syncFocusVideoTime(audio.currentTime || 0, true);
     startLyricLoop();
   }
 });
@@ -1365,10 +1459,12 @@ audio.addEventListener("seeked", () => {
 audio.addEventListener("play", () => {
   resetSmoothClock();
   startLyricLoop();
+  updateFocusVideoPlayback();
 });
 
 audio.addEventListener("pause", () => {
   resetSmoothClock();
+  focusBgVideo?.pause();
 });
 
 audio.onended = () => {
@@ -1418,6 +1514,7 @@ function setFocusMode(enabled) {
   document.getElementById("focusStage")?.setAttribute("aria-hidden", String(!enabled));
   if (!enabled) {
     document.body.classList.remove("reveal-left", "reveal-right", "reveal-bottom");
+    focusBgVideo?.pause();
   } else {
     lyricScroll.focus.initialized = false;
     renderFocusLyrics();
@@ -1428,6 +1525,7 @@ function setFocusMode(enabled) {
     syncActiveLyric(audio.currentTime || 0, true);
     startVisualizerLoop();
     startLyricLoop();
+    updateFocusVideoPlayback();
   }
 }
 

@@ -21,6 +21,7 @@ struct YtDlpEntry {
     thumbnail: Option<String>,
     thumbnails: Option<Vec<YtDlpThumb>>,
     http_headers: Option<HashMap<String, String>>,
+    formats: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -28,10 +29,17 @@ struct YtDlpThumb {
     url: String,
 }
 
+pub struct ResolvedVideo {
+    pub stream_url: String,
+    pub content_type: Option<String>,
+    pub http_headers: HashMap<String, String>,
+}
+
 pub struct ResolvedAudio {
     pub stream_url: String,
     pub content_type: Option<String>,
     pub http_headers: HashMap<String, String>,
+    pub video: Option<ResolvedVideo>,
 }
 
 pub fn ytdlp_filename() -> &'static str {
@@ -288,11 +296,127 @@ pub fn resolve_stream_url(source_url: &str, bin_dir: &Path) -> Result<ResolvedAu
         _ => "audio/mp4".to_string(),
     });
 
+    let audio_headers = entry.http_headers.unwrap_or_default();
+    let video = entry
+        .formats
+        .as_deref()
+        .and_then(|fmts| pick_background_video(fmts, &audio_headers));
+
     Ok(ResolvedAudio {
         stream_url,
         content_type,
-        http_headers: entry.http_headers.unwrap_or_default(),
+        http_headers: audio_headers,
+        video,
     })
+}
+
+/// Picks a lightweight direct HTTPS video stream (preferring ~480p H.264 MP4 or VP9 WebM)
+/// from yt-dlp's already-fetched format list for Focus Mode's blurred background video.
+fn pick_background_video(
+    formats: &[serde_json::Value],
+    fallback_headers: &HashMap<String, String>,
+) -> Option<ResolvedVideo> {
+    let mut best_score: i32 = -1;
+    let mut best_video: Option<ResolvedVideo> = None;
+
+    for fmt in formats {
+        let Some(url) = fmt.get("url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+
+        let vcodec = fmt
+            .get("vcodec")
+            .and_then(|v| v.as_str())
+            .unwrap_or("none")
+            .to_ascii_lowercase();
+        if vcodec.is_empty() || vcodec == "none" || vcodec == "images" {
+            continue;
+        }
+
+        let protocol = fmt
+            .get("protocol")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if protocol.contains("m3u8")
+            || protocol.contains("mhtml")
+            || protocol.contains("dash")
+            || protocol.contains("f4m")
+        {
+            continue;
+        }
+
+        let ext = fmt
+            .get("ext")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext != "mp4" && ext != "webm" {
+            continue;
+        }
+
+        let height = fmt
+            .get("height")
+            .and_then(|v| v.as_f64())
+            .map(|h| h.round().max(0.0) as u32)
+            .unwrap_or(0);
+
+        let mut score: i32 = match height {
+            420..=540 => 115,
+            340..=419 => 105,
+            541..=720 => 92,
+            240..=339 => 75,
+            721..=1080 => 55,
+            1..=239 => 30,
+            _ => 15,
+        };
+
+        if ext == "mp4" && vcodec.starts_with("avc") {
+            score += 40;
+        } else if ext == "webm" && (vcodec.starts_with("vp9") || vcodec.starts_with("vp09")) {
+            score += 30;
+        } else if ext == "mp4" {
+            score += 20;
+        } else {
+            score += 15;
+        }
+
+        let acodec = fmt
+            .get("acodec")
+            .and_then(|v| v.as_str())
+            .unwrap_or("none")
+            .to_ascii_lowercase();
+        if acodec == "none" || acodec.is_empty() {
+            score += 10;
+        }
+
+        if score > best_score {
+            let mut http_headers = fallback_headers.clone();
+            if let Some(hdr_map) = fmt.get("http_headers").and_then(|v| v.as_object()) {
+                for (k, v) in hdr_map {
+                    if let Some(s) = v.as_str() {
+                        http_headers.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            let content_type = Some(if ext == "webm" {
+                "video/webm".to_string()
+            } else {
+                "video/mp4".to_string()
+            });
+            best_score = score;
+            best_video = Some(ResolvedVideo {
+                stream_url: url.to_string(),
+                content_type,
+                http_headers,
+            });
+        }
+    }
+
+    best_video
 }
 
 fn ytdlp_search(

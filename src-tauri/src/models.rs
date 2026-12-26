@@ -28,5 +28,6 @@ pub struct LyricLine {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayReadyResponse {
     pub stream_url: String,
+    pub video_url: Option<String>,
     pub local_path: String,
 }

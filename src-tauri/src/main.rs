@@ -79,6 +79,16 @@ fn resolve_and_cache_stream(
                 resolved.content_type,
                 resolved.http_headers,
             );
+            if let Some(video) = resolved.video {
+                let video_key = format!("video::{source_id}");
+                stream_server::put_upstream(
+                    streams,
+                    &video_key,
+                    video.stream_url,
+                    video.content_type,
+                    video.http_headers,
+                );
+            }
             Ok(())
         }
         Err(e) => Err(e),
@@ -205,6 +215,7 @@ async fn prepare_track(
             );
             return Ok(PlayReadyResponse {
                 stream_url,
+                video_url: None,
                 local_path: existing,
             });
         }
@@ -225,8 +236,16 @@ async fn prepare_track(
             "http://127.0.0.1:{audio_port}/proxy?id={}",
             urlencoding::encode(&source_id)
         );
+        let video_key = format!("video::{source_id}");
+        let video_url = stream_server::get_upstream(&streams, &video_key).map(|_| {
+            format!(
+                "http://127.0.0.1:{audio_port}/proxy?id={}",
+                urlencoding::encode(&video_key)
+            )
+        });
         return Ok(PlayReadyResponse {
             stream_url,
+            video_url,
             local_path: String::new(),
         });
     }
@@ -244,14 +263,22 @@ async fn prepare_track(
     .await
     .map_err(|e| format!("Resolve task error: {e}"))??;
 
-    stream_server::cache_full_track_async(agent, streams, source_id.clone());
+    stream_server::cache_full_track_async(agent, streams.clone(), source_id.clone());
 
     let stream_url = format!(
         "http://127.0.0.1:{audio_port}/proxy?id={}",
         urlencoding::encode(&source_id)
     );
+    let video_key = format!("video::{source_id}");
+    let video_url = stream_server::get_upstream(&streams, &video_key).map(|_| {
+        format!(
+            "http://127.0.0.1:{audio_port}/proxy?id={}",
+            urlencoding::encode(&video_key)
+        )
+    });
     Ok(PlayReadyResponse {
         stream_url,
+        video_url,
         local_path: String::new(),
     })
 }
