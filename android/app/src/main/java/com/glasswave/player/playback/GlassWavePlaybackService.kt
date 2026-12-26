@@ -84,16 +84,12 @@ object PlaybackEngine {
         if (svc != null) {
             svc.playQueueInternal(tracks, idx)
         } else {
+            // Queue will start immediately once MediaController binds GlassWavePlaybackService
             pendingQueue = tracks to idx
-            val intent = Intent(context.applicationContext, GlassWavePlaybackService::class.java)
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.applicationContext.startForegroundService(intent)
-                } else {
-                    context.applicationContext.startService(intent)
-                }
-            } catch (_: Exception) {
-                context.applicationContext.startService(intent)
+            runCatching {
+                context.applicationContext.startService(
+                    Intent(context.applicationContext, GlassWavePlaybackService::class.java)
+                )
             }
         }
     }
@@ -264,9 +260,11 @@ class GlassWavePlaybackService : MediaSessionService() {
         val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val sessionActivity = PendingIntent.getActivity(this, 0, launchIntent, piFlags)
 
-        mediaSession = MediaSession.Builder(this, sessionPlayer)
+        val session = MediaSession.Builder(this, sessionPlayer)
             .setSessionActivity(sessionActivity)
             .build()
+        mediaSession = session
+        addSession(session)
 
         startProgressLoop()
         PlaybackEngine.attachService(this)

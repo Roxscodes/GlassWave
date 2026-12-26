@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -44,7 +45,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -57,13 +58,14 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -71,6 +73,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -84,8 +87,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -116,7 +123,7 @@ import com.glasswave.player.ui.theme.TextMuted
 import com.glasswave.player.ui.theme.TextPrimary
 import kotlinx.coroutines.launch
 
-private enum class MainTab { Home, Search, Library }
+private enum class MainView { Home, Search }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -124,6 +131,8 @@ fun GlassWaveRootScreen(onMinimizeToBackground: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val keyboard = LocalSoftwareKeyboardController.current
 
     val playback by PlaybackEngine.state.collectAsState()
     val user by CloudSyncRepository.user.collectAsState()
@@ -132,7 +141,7 @@ fun GlassWaveRootScreen(onMinimizeToBackground: () -> Unit) {
     val activePlaylistTracks by CloudSyncRepository.activePlaylistTracks.collectAsState()
     val authStatus by CloudSyncRepository.authStatus.collectAsState()
 
-    var activeTab by remember { mutableStateOf(MainTab.Home) }
+    var activeView by remember { mutableStateOf(MainView.Home) }
     var selectedPlaylist by remember { mutableStateOf<Playlist?>(null) }
     var focusMode by remember { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
@@ -156,18 +165,22 @@ fun GlassWaveRootScreen(onMinimizeToBackground: () -> Unit) {
             showQueueSheet -> showQueueSheet = false
             playlistPickerTrack != null -> playlistPickerTrack = null
             showCreatePlaylistDialog -> showCreatePlaylistDialog = false
+            drawerState.isOpen -> scope.launch { drawerState.close() }
             focusMode -> focusMode = false
             selectedPlaylist != null -> {
                 selectedPlaylist = null
                 CloudSyncRepository.subscribePlaylistTracks(null)
             }
-            activeTab != MainTab.Home -> activeTab = MainTab.Home
+            activeView != MainView.Home -> activeView = MainView.Home
             else -> onMinimizeToBackground()
         }
     }
 
     fun runSearch(q: String = searchQuery, platform: String = searchPlatform) {
         if (q.isBlank()) return
+        selectedPlaylist = null
+        CloudSyncRepository.subscribePlaylistTracks(null)
+        activeView = MainView.Search
         scope.launch {
             isSearching = true
             searchResults = runCatching { MusicProviders.search(q, platform) }
@@ -180,177 +193,247 @@ fun GlassWaveRootScreen(onMinimizeToBackground: () -> Unit) {
     Box(modifier = Modifier.fillMaxSize().background(BgDark)) {
         AmbientBackdrop(artworkUrl = playback.currentTrack?.thumbnailUrl)
 
-        Scaffold(
-            containerColor = Color.Transparent,
-            snackbarHost = { SnackbarHost(snackbarHostState) },
-            bottomBar = {
-                Column(modifier = Modifier.background(Color(0xE60B0E15)).navigationBarsPadding()) {
-                    playback.currentTrack?.let { current ->
-                        MiniPlayerBar(
-                            track = current,
-                            isPlaying = playback.isPlaying,
-                            isLoading = playback.isLoading,
-                            onTapBar = { focusMode = true },
-                            onTogglePlay = { PlaybackEngine.togglePlayPause() },
-                            onNext = { PlaybackEngine.skipNext() },
-                        )
-                    }
-                    NavigationBar(
-                        containerColor = Color.Transparent,
-                        tonalElevation = 0.dp,
-                    ) {
-                        val navColors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = AccentGreen,
-                            selectedTextColor = TextPrimary,
-                            indicatorColor = Color(0x241DB954),
-                            unselectedIconColor = TextMuted,
-                            unselectedTextColor = TextMuted,
-                        )
-                        NavigationBarItem(
-                            selected = activeTab == MainTab.Home && selectedPlaylist == null,
-                            onClick = {
-                                selectedPlaylist = null
-                                CloudSyncRepository.subscribePlaylistTracks(null)
-                                activeTab = MainTab.Home
-                            },
-                            icon = { Icon(Icons.Rounded.Home, contentDescription = "Home") },
-                            label = { Text("Home") },
-                            colors = navColors,
-                        )
-                        NavigationBarItem(
-                            selected = activeTab == MainTab.Search && selectedPlaylist == null,
-                            onClick = {
-                                selectedPlaylist = null
-                                CloudSyncRepository.subscribePlaylistTracks(null)
-                                activeTab = MainTab.Search
-                            },
-                            icon = { Icon(Icons.Rounded.Search, contentDescription = "Search") },
-                            label = { Text("Search") },
-                            colors = navColors,
-                        )
-                        NavigationBarItem(
-                            selected = activeTab == MainTab.Library || selectedPlaylist != null,
-                            onClick = {
-                                selectedPlaylist = null
-                                CloudSyncRepository.subscribePlaylistTracks(null)
-                                activeTab = MainTab.Library
-                            },
-                            icon = { Icon(Icons.Rounded.LibraryMusic, contentDescription = "Library") },
-                            label = { Text("Library") },
-                            colors = navColors,
-                        )
-                    }
-                }
-            },
-        ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .padding(bottom = innerPadding.calculateBottomPadding()),
-            ) {
-                val openPl = selectedPlaylist
-                if (openPl != null) {
-                    PlaylistDetailScreen(
-                        playlist = openPl,
-                        tracks = activePlaylistTracks,
-                        currentTrackId = playback.currentTrack?.sourceId,
-                        onBack = {
+        ModalNavigationDrawer(
+            drawerState = drawerState,
+            scrimColor = Color(0x99000000),
+            drawerContent = {
+                ModalDrawerSheet(
+                    drawerContainerColor = Color(0xF511141D),
+                    drawerContentColor = TextPrimary,
+                    modifier = Modifier.width(296.dp),
+                ) {
+                    SidebarDrawerContent(
+                        activeView = activeView,
+                        selectedPlaylistId = selectedPlaylist?.id,
+                        user = user,
+                        authStatus = authStatus,
+                        playlists = playlists,
+                        onSelectHome = {
                             selectedPlaylist = null
                             CloudSyncRepository.subscribePlaylistTracks(null)
+                            activeView = MainView.Home
+                            scope.launch { drawerState.close() }
                         },
-                        onPlayAll = {
-                            if (activePlaylistTracks.isNotEmpty()) {
-                                PlaybackEngine.playQueue(context, activePlaylistTracks, 0)
-                            }
+                        onSelectSearch = {
+                            selectedPlaylist = null
+                            CloudSyncRepository.subscribePlaylistTracks(null)
+                            activeView = MainView.Search
+                            scope.launch { drawerState.close() }
                         },
-                        onPlayTrack = { idx ->
-                            PlaybackEngine.playQueue(context, activePlaylistTracks, idx)
+                        onCreatePlaylist = {
+                            showCreatePlaylistDialog = true
                         },
-                        onRemoveTrack = { track ->
+                        onSelectPlaylist = { pl ->
+                            selectedPlaylist = pl
+                            CloudSyncRepository.subscribePlaylistTracks(pl.id)
+                            scope.launch { drawerState.close() }
+                        },
+                        onSignIn = {
                             scope.launch {
-                                CloudSyncRepository.removeTrackFromPlaylist(openPl.id, track.sourceId)
-                                    .onSuccess { snackbarHostState.showSnackbar("Removed from ${openPl.name}") }
-                                    .onFailure { snackbarHostState.showSnackbar("Remove failed: ${it.localizedMessage}") }
+                                CloudSyncRepository.signInWithGoogle(context)
+                                    .onSuccess { snackbarHostState.showSnackbar("Signed in — Cloud Sync is live!") }
+                                    .onFailure { snackbarHostState.showSnackbar("Sign-in failed: ${it.localizedMessage}") }
                             }
                         },
-                        onDeletePlaylist = {
-                            scope.launch {
-                                CloudSyncRepository.deletePlaylist(openPl.id)
-                                    .onSuccess {
-                                        selectedPlaylist = null
-                                        CloudSyncRepository.subscribePlaylistTracks(null)
-                                        snackbarHostState.showSnackbar("Deleted playlist")
-                                    }
-                            }
+                        onSignOut = {
+                            CloudSyncRepository.signOut()
+                            scope.launch { snackbarHostState.showSnackbar("Signed out") }
                         },
                     )
-                } else {
-                    when (activeTab) {
-                        MainTab.Home -> HomeTabScreen(
-                            user = user,
-                            authStatus = authStatus,
-                            recents = recents,
-                            playlists = playlists,
-                            currentTrackId = playback.currentTrack?.sourceId,
-                            onSignIn = {
-                                scope.launch {
-                                    CloudSyncRepository.signInWithGoogle(context)
-                                        .onSuccess { snackbarHostState.showSnackbar("Signed in as ${it.displayName}") }
-                                        .onFailure { snackbarHostState.showSnackbar("Sign-in failed: ${it.localizedMessage}") }
-                                }
-                            },
-                            onOpenPlaylist = { pl ->
-                                selectedPlaylist = pl
-                                CloudSyncRepository.subscribePlaylistTracks(pl.id)
-                            },
-                            onPlayTrack = { list, idx -> PlaybackEngine.playQueue(context, list, idx) },
-                            onAddToPlaylist = { playlistPickerTrack = it },
-                            onGoSearch = { activeTab = MainTab.Search },
+                }
+            },
+        ) {
+            Scaffold(
+                containerColor = Color.Transparent,
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                bottomBar = {
+                    // Windows-style frosted-glass bottom Player Bar (no bottom tab bar!)
+                    Box(modifier = Modifier.navigationBarsPadding()) {
+                        GlassPlayerBar(
+                            playback = playback,
+                            onOpenFocus = { if (playback.currentTrack != null) focusMode = true },
+                            onTogglePlay = { PlaybackEngine.togglePlayPause() },
+                            onPrev = { PlaybackEngine.skipPrevious() },
+                            onNext = { PlaybackEngine.skipNext() },
+                            onSeek = { PlaybackEngine.seekTo(it) },
+                            onOpenQueue = { showQueueSheet = true },
                         )
+                    }
+                },
+            ) { innerPadding ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .padding(bottom = innerPadding.calculateBottomPadding()),
+                ) {
+                    // Windows-style Glass Top Bar (Menu + Search Pill + Platform Chips)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(SurfaceGlass)
+                            .border(1.dp, BorderGlass, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            IconButton(
+                                onClick = { scope.launch { drawerState.open() } },
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0x14FFFFFF)),
+                            ) {
+                                Icon(Icons.Rounded.Menu, contentDescription = "Menu", tint = TextPrimary)
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                modifier = Modifier.weight(1f),
+                                placeholder = {
+                                    Text(
+                                        "What do you want to play?",
+                                        color = TextMuted,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = TextMuted, modifier = Modifier.size(18.dp)) },
+                                trailingIcon = {
+                                    if (searchQuery.isNotEmpty()) {
+                                        IconButton(onClick = { searchQuery = "" }) {
+                                            Icon(Icons.Rounded.Close, contentDescription = "Clear", tint = TextMuted, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(999.dp),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(onSearch = {
+                                    keyboard?.hide()
+                                    runSearch()
+                                }),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedContainerColor = Color(0x16FFFFFF),
+                                    unfocusedContainerColor = Color(0x10FFFFFF),
+                                    focusedBorderColor = AccentGreen,
+                                    unfocusedBorderColor = BorderGlass,
+                                    focusedTextColor = TextPrimary,
+                                    unfocusedTextColor = TextPrimary,
+                                ),
+                            )
+                        }
 
-                        MainTab.Search -> SearchTabScreen(
-                            query = searchQuery,
-                            platform = searchPlatform,
-                            isSearching = isSearching,
-                            results = searchResults,
-                            currentTrackId = playback.currentTrack?.sourceId,
-                            onQueryChange = { searchQuery = it },
-                            onPlatformChange = { p ->
-                                searchPlatform = p
-                                if (searchQuery.isNotBlank()) runSearch(searchQuery, p)
-                            },
-                            onSubmit = { runSearch() },
-                            onPlayTrack = { idx -> PlaybackEngine.playQueue(context, searchResults, idx) },
-                            onAddToPlaylist = { playlistPickerTrack = it },
-                        )
+                        Spacer(Modifier.height(8.dp))
 
-                        MainTab.Library -> LibraryTabScreen(
-                            user = user,
-                            authStatus = authStatus,
-                            playlists = playlists,
-                            onSignIn = {
-                                scope.launch {
-                                    CloudSyncRepository.signInWithGoogle(context)
-                                        .onSuccess { snackbarHostState.showSnackbar("Signed in — Cloud Sync is live!") }
-                                        .onFailure { snackbarHostState.showSnackbar("Sign-in failed: ${it.localizedMessage}") }
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            listOf("all" to "All", "youtube" to "YouTube", "audius" to "Audius", "bandcamp" to "Bandcamp")
+                                .forEach { (key, label) ->
+                                    val active = searchPlatform == key
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(if (active) Color.White else Color(0x14FFFFFF))
+                                            .clickable {
+                                                searchPlatform = key
+                                                if (searchQuery.isNotBlank()) runSearch(searchQuery, key)
+                                            }
+                                            .padding(horizontal = 13.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            label,
+                                            color = if (active) Color.Black else TextPrimary,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 12.sp,
+                                        )
+                                    }
                                 }
-                            },
-                            onSignOut = {
-                                CloudSyncRepository.signOut()
-                                scope.launch { snackbarHostState.showSnackbar("Signed out") }
-                            },
-                            onCreatePlaylist = { showCreatePlaylistDialog = true },
-                            onOpenPlaylist = { pl ->
-                                selectedPlaylist = pl
-                                CloudSyncRepository.subscribePlaylistTracks(pl.id)
-                            },
-                        )
+                        }
+                    }
+
+                    // Main Content Area
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        val openPl = selectedPlaylist
+                        if (openPl != null) {
+                            PlaylistDetailScreen(
+                                playlist = openPl,
+                                tracks = activePlaylistTracks,
+                                currentTrackId = playback.currentTrack?.sourceId,
+                                onBack = {
+                                    selectedPlaylist = null
+                                    CloudSyncRepository.subscribePlaylistTracks(null)
+                                },
+                                onPlayAll = {
+                                    if (activePlaylistTracks.isNotEmpty()) {
+                                        PlaybackEngine.playQueue(context, activePlaylistTracks, 0)
+                                    }
+                                },
+                                onPlayTrack = { idx ->
+                                    PlaybackEngine.playQueue(context, activePlaylistTracks, idx)
+                                },
+                                onRemoveTrack = { track ->
+                                    scope.launch {
+                                        CloudSyncRepository.removeTrackFromPlaylist(openPl.id, track.sourceId)
+                                            .onSuccess { snackbarHostState.showSnackbar("Removed from ${openPl.name}") }
+                                            .onFailure { snackbarHostState.showSnackbar("Remove failed: ${it.localizedMessage}") }
+                                    }
+                                },
+                                onDeletePlaylist = {
+                                    scope.launch {
+                                        CloudSyncRepository.deletePlaylist(openPl.id)
+                                            .onSuccess {
+                                                selectedPlaylist = null
+                                                CloudSyncRepository.subscribePlaylistTracks(null)
+                                                snackbarHostState.showSnackbar("Deleted playlist")
+                                            }
+                                    }
+                                },
+                            )
+                        } else if (activeView == MainView.Search) {
+                            SearchResultsPane(
+                                isSearching = isSearching,
+                                results = searchResults,
+                                currentTrackId = playback.currentTrack?.sourceId,
+                                onPlayTrack = { idx -> PlaybackEngine.playQueue(context, searchResults, idx) },
+                                onAddToPlaylist = { playlistPickerTrack = it },
+                            )
+                        } else {
+                            HomePane(
+                                user = user,
+                                authStatus = authStatus,
+                                recents = recents,
+                                playlists = playlists,
+                                currentTrackId = playback.currentTrack?.sourceId,
+                                onSignIn = {
+                                    scope.launch {
+                                        CloudSyncRepository.signInWithGoogle(context)
+                                            .onSuccess { snackbarHostState.showSnackbar("Signed in as ${it.displayName}") }
+                                            .onFailure { snackbarHostState.showSnackbar("Sign-in failed: ${it.localizedMessage}") }
+                                    }
+                                },
+                                onOpenPlaylist = { pl ->
+                                    selectedPlaylist = pl
+                                    CloudSyncRepository.subscribePlaylistTracks(pl.id)
+                                },
+                                onPlayTrack = { list, idx -> PlaybackEngine.playQueue(context, list, idx) },
+                                onAddToPlaylist = { playlistPickerTrack = it },
+                            )
+                        }
                     }
                 }
             }
         }
 
+        // Full-Screen Focus Mode (Spinning Vinyl + BORDERLESS Fading Lyrics + Liquid Wave)
         AnimatedVisibility(
             visible = focusMode,
             enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(),
@@ -414,7 +497,7 @@ fun GlassWaveRootScreen(onMinimizeToBackground: () -> Unit) {
                 Spacer(Modifier.height(14.dp))
                 if (user == null) {
                     Text(
-                        "Sign in with Google on Home or Library to sync playlists with Windows.",
+                        "Sign in with Google from the sidebar to sync playlists with Windows.",
                         color = TextMuted,
                         fontSize = 14.sp,
                     )
@@ -534,6 +617,174 @@ fun GlassWaveRootScreen(onMinimizeToBackground: () -> Unit) {
 }
 
 @Composable
+private fun SidebarDrawerContent(
+    activeView: MainView,
+    selectedPlaylistId: String?,
+    user: CloudUser?,
+    authStatus: String?,
+    playlists: List<Playlist>,
+    onSelectHome: () -> Unit,
+    onSelectSearch: () -> Unit,
+    onCreatePlaylist: () -> Unit,
+    onSelectPlaylist: (Playlist) -> Unit,
+    onSignIn: () -> Unit,
+    onSignOut: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(14.dp),
+    ) {
+        Text("GlassWave", fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = TextPrimary)
+        Spacer(Modifier.height(14.dp))
+
+        SidebarNavItem(
+            icon = Icons.Rounded.Home,
+            label = "Home",
+            active = activeView == MainView.Home && selectedPlaylistId == null,
+            onClick = onSelectHome,
+        )
+        Spacer(Modifier.height(4.dp))
+        SidebarNavItem(
+            icon = Icons.Rounded.Search,
+            label = "Search",
+            active = activeView == MainView.Search && selectedPlaylistId == null,
+            onClick = onSelectSearch,
+        )
+
+        Spacer(Modifier.height(14.dp))
+        HorizontalDivider(color = BorderGlass)
+        Spacer(Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Your Library", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextMuted)
+            if (user != null) {
+                IconButton(onClick = onCreatePlaylist, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Rounded.Add, contentDescription = "Create playlist", tint = AccentGreen)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            items(playlists, key = { it.id }) { pl ->
+                val isSelected = pl.id == selectedPlaylistId
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isSelected) Color(0x221DB954) else Color.Transparent)
+                        .clickable { onSelectPlaylist(pl) }
+                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PlaylistThumb(pl.coverUrl, 40.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            pl.name,
+                            color = if (isSelected) AccentGreen else TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text("${pl.trackCount} tracks", fontSize = 11.sp, color = TextMuted)
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        HorizontalDivider(color = BorderGlass)
+        Spacer(Modifier.height(10.dp))
+
+        // Google Cloud Sync Account Footer (mirrors Windows sidebar)
+        if (user != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(SurfaceCard)
+                    .padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (user.photoUrl.isNotBlank()) {
+                    AsyncImage(
+                        model = user.photoUrl,
+                        contentDescription = null,
+                        modifier = Modifier.size(36.dp).clip(CircleShape),
+                        contentScale = ContentScale.Crop,
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier.size(36.dp).clip(CircleShape).background(AccentGreen),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(user.displayName.take(1).uppercase(), color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(user.displayName, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Cloud Sync Live", fontSize = 11.sp, color = AccentGreen)
+                }
+                IconButton(onClick = onSignOut, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = "Sign out", tint = TextMuted, modifier = Modifier.size(18.dp))
+                }
+            }
+        } else {
+            Button(
+                onClick = onSignIn,
+                enabled = authStatus == null,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = Color.White),
+                shape = RoundedCornerShape(999.dp),
+            ) {
+                Text(authStatus ?: "Sign in with Google", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SidebarNavItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (active) Color(0x18FFFFFF) else Color.Transparent)
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, contentDescription = null, tint = if (active) TextPrimary else TextMuted, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(12.dp))
+        Text(
+            label,
+            color = if (active) TextPrimary else TextMuted,
+            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+            fontSize = 15.sp,
+        )
+    }
+}
+
+@Composable
 private fun AmbientBackdrop(artworkUrl: String?) {
     Box(modifier = Modifier.fillMaxSize()) {
         if (!artworkUrl.isNullOrBlank()) {
@@ -542,7 +793,7 @@ private fun AmbientBackdrop(artworkUrl: String?) {
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize().blur(48.dp),
-                alpha = 0.28f,
+                alpha = 0.30f,
             )
         }
         Box(
@@ -562,7 +813,7 @@ private fun AmbientBackdrop(artworkUrl: String?) {
 }
 
 @Composable
-private fun HomeTabScreen(
+private fun HomePane(
     user: CloudUser?,
     authStatus: String?,
     recents: List<Track>,
@@ -572,60 +823,31 @@ private fun HomeTabScreen(
     onOpenPlaylist: (Playlist) -> Unit,
     onPlayTrack: (List<Track>, Int) -> Unit,
     onAddToPlaylist: (Track) -> Unit,
-    onGoSearch: () -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
+        contentPadding = PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column {
-                    Text("GlassWave", fontSize = 26.sp, fontWeight = FontWeight.ExtraBold, color = TextPrimary)
-                    Text(
-                        if (user != null) "Cloud Sync Live · ${user.displayName}" else "Native Android Player",
-                        fontSize = 13.sp,
-                        color = if (user != null) AccentGreen else TextMuted,
-                    )
-                }
-                if (user == null) {
-                    Button(
-                        onClick = onSignIn,
-                        enabled = authStatus == null,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.White),
-                        shape = RoundedCornerShape(999.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    ) {
-                        Text(authStatus ?: "Sign in", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    }
-                }
-            }
-        }
-
         if (playlists.isNotEmpty()) {
             item {
-                Text("Your Playlists", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text("Your Playlists", fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(10.dp))
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     items(playlists, key = { it.id }) { pl ->
                         Column(
                             modifier = Modifier
-                                .width(136.dp)
-                                .clip(RoundedCornerShape(14.dp))
+                                .width(132.dp)
+                                .clip(RoundedCornerShape(12.dp))
                                 .background(SurfaceCard)
-                                .border(1.dp, BorderGlass, RoundedCornerShape(14.dp))
+                                .border(1.dp, BorderGlass, RoundedCornerShape(12.dp))
                                 .clickable { onOpenPlaylist(pl) }
-                                .padding(10.dp),
+                                .padding(9.dp),
                         ) {
-                            PlaylistThumb(pl.coverUrl, 116.dp)
+                            PlaylistThumb(pl.coverUrl, 114.dp)
                             Spacer(Modifier.height(8.dp))
-                            Text(pl.name, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${pl.trackCount} tracks", fontSize = 12.sp, color = TextMuted)
+                            Text(pl.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("${pl.trackCount} tracks", fontSize = 11.sp, color = TextMuted)
                         }
                     }
                 }
@@ -634,7 +856,7 @@ private fun HomeTabScreen(
 
         if (recents.isNotEmpty()) {
             item {
-                Text("Recently Played", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text("Recently Played", fontSize = 17.sp, fontWeight = FontWeight.Bold)
             }
             itemsIndexed(recents, key = { _, t -> t.sourceId }) { idx, track ->
                 TrackListRow(
@@ -649,29 +871,32 @@ private fun HomeTabScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
+                        .clip(RoundedCornerShape(16.dp))
                         .background(SurfaceCard)
-                        .border(1.dp, BorderGlass, RoundedCornerShape(18.dp))
-                        .padding(24.dp),
+                        .border(1.dp, BorderGlass, RoundedCornerShape(16.dp))
+                        .padding(22.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(40.dp))
-                    Spacer(Modifier.height(10.dp))
-                    Text("Ready to spin", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(36.dp))
+                    Spacer(Modifier.height(8.dp))
+                    Text("Welcome to GlassWave", fontSize = 17.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "Search YouTube, Audius, or Bandcamp, or sign in with Google to pull your Windows playlists live.",
+                        "Search above to stream YouTube, Audius, or Bandcamp, or sign in with Google to sync your Windows playlists.",
                         color = TextMuted,
                         fontSize = 13.sp,
                         textAlign = TextAlign.Center,
                     )
-                    Spacer(Modifier.height(14.dp))
-                    Button(
-                        onClick = onGoSearch,
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentGreen),
-                        shape = RoundedCornerShape(999.dp),
-                    ) {
-                        Text("Search Music", color = Color.Black, fontWeight = FontWeight.Bold)
+                    if (user == null) {
+                        Spacer(Modifier.height(14.dp))
+                        Button(
+                            onClick = onSignIn,
+                            enabled = authStatus == null,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color.White),
+                            shape = RoundedCornerShape(999.dp),
+                        ) {
+                            Text(authStatus ?: "Sign in with Google", color = Color.Black, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
@@ -680,199 +905,34 @@ private fun HomeTabScreen(
 }
 
 @Composable
-private fun SearchTabScreen(
-    query: String,
-    platform: String,
+private fun SearchResultsPane(
     isSearching: Boolean,
     results: List<Track>,
     currentTrackId: String?,
-    onQueryChange: (String) -> Unit,
-    onPlatformChange: (String) -> Unit,
-    onSubmit: () -> Unit,
     onPlayTrack: (Int) -> Unit,
     onAddToPlaylist: (Track) -> Unit,
 ) {
-    val keyboard = LocalSoftwareKeyboardController.current
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)) {
-        OutlinedTextField(
-            value = query,
-            onValueChange = onQueryChange,
-            modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text("Search songs or paste YouTube URL...", color = TextMuted) },
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = TextMuted) },
-            trailingIcon = {
-                if (query.isNotEmpty()) {
-                    IconButton(onClick = { onQueryChange("") }) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Clear", tint = TextMuted)
-                    }
-                }
-            },
-            singleLine = true,
-            shape = RoundedCornerShape(999.dp),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = {
-                keyboard?.hide()
-                onSubmit()
-            }),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedContainerColor = Color(0x18FFFFFF),
-                unfocusedContainerColor = Color(0x12FFFFFF),
-                focusedBorderColor = AccentGreen,
-                unfocusedBorderColor = BorderGlass,
-                focusedTextColor = TextPrimary,
-                unfocusedTextColor = TextPrimary,
-            ),
-        )
-
-        Spacer(Modifier.height(10.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+    if (isSearching) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = AccentGreen)
+        }
+    } else if (results.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text("Type in the search bar above to find tracks", color = TextMuted, fontSize = 14.sp)
+        }
+    } else {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            listOf("all" to "All", "youtube" to "YouTube", "audius" to "Audius", "bandcamp" to "Bandcamp")
-                .forEach { (key, label) ->
-                    val active = platform == key
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (active) Color.White else SurfaceCard)
-                            .clickable { onPlatformChange(key) }
-                            .padding(horizontal = 14.dp, vertical = 7.dp),
-                    ) {
-                        Text(
-                            label,
-                            color = if (active) Color.Black else TextPrimary,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 13.sp,
-                        )
-                    }
-                }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        if (isSearching) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = AccentGreen)
-            }
-        } else if (results.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("Search for any artist, track, or YouTube link", color = TextMuted, fontSize = 14.sp)
-            }
-        } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                itemsIndexed(results, key = { idx, t -> "${t.sourceId}_$idx" }) { idx, track ->
-                    TrackListRow(
-                        track = track,
-                        isCurrent = track.sourceId == currentTrackId,
-                        onClick = { onPlayTrack(idx) },
-                        onAddClick = { onAddToPlaylist(track) },
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LibraryTabScreen(
-    user: CloudUser?,
-    authStatus: String?,
-    playlists: List<Playlist>,
-    onSignIn: () -> Unit,
-    onSignOut: () -> Unit,
-    onCreatePlaylist: () -> Unit,
-    onOpenPlaylist: (Playlist) -> Unit,
-) {
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Your Library", fontSize = 24.sp, fontWeight = FontWeight.ExtraBold)
-                if (user != null) {
-                    IconButton(onClick = onCreatePlaylist) {
-                        Icon(Icons.Rounded.Add, contentDescription = "New Playlist", tint = AccentGreen)
-                    }
-                }
-            }
-        }
-
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(SurfaceCard)
-                    .border(1.dp, BorderGlass, RoundedCornerShape(16.dp))
-                    .padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (user != null) {
-                    if (user.photoUrl.isNotBlank()) {
-                        AsyncImage(
-                            model = user.photoUrl,
-                            contentDescription = null,
-                            modifier = Modifier.size(44.dp).clip(CircleShape),
-                            contentScale = ContentScale.Crop,
-                        )
-                    } else {
-                        Box(
-                            modifier = Modifier.size(44.dp).clip(CircleShape).background(AccentGreen),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(user.displayName.take(1).uppercase(), color = Color.Black, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(user.displayName, fontWeight = FontWeight.Bold)
-                        Text("Cloud Sync Live", fontSize = 12.sp, color = AccentGreen)
-                    }
-                    IconButton(onClick = onSignOut) {
-                        Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = "Sign out", tint = TextMuted)
-                    }
-                } else {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("GlassWave Cloud Sync", fontWeight = FontWeight.Bold)
-                        Text("Sign in with Google to sync playlists with Windows.", fontSize = 12.sp, color = TextMuted)
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Button(
-                        onClick = onSignIn,
-                        enabled = authStatus == null,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.White),
-                        shape = RoundedCornerShape(999.dp),
-                    ) {
-                        Text(authStatus ?: "Sign in", color = Color.Black, fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-        }
-
-        items(playlists, key = { it.id }) { pl ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(SurfaceCard)
-                    .clickable { onOpenPlaylist(pl) }
-                    .padding(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                PlaylistThumb(pl.coverUrl, 54.dp)
-                Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(pl.name, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("${pl.trackCount} tracks", fontSize = 12.sp, color = TextMuted)
-                }
+            itemsIndexed(results, key = { idx, t -> "${t.sourceId}_$idx" }) { idx, track ->
+                TrackListRow(
+                    track = track,
+                    isCurrent = track.sourceId == currentTrackId,
+                    onClick = { onPlayTrack(idx) },
+                    onAddClick = { onAddToPlaylist(track) },
+                )
             }
         }
     }
@@ -889,9 +949,9 @@ private fun PlaylistDetailScreen(
     onRemoveTrack: (Track) -> Unit,
     onDeletePlaylist: () -> Unit,
 ) {
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onBack) {
@@ -899,7 +959,7 @@ private fun PlaylistDetailScreen(
             }
             Text(
                 playlist.name,
-                fontSize = 20.sp,
+                fontSize = 19.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
                 maxLines = 1,
@@ -911,14 +971,14 @@ private fun PlaylistDetailScreen(
         }
 
         Row(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PlaylistThumb(playlist.coverUrl, 84.dp)
-            Spacer(Modifier.width(14.dp))
+            PlaylistThumb(playlist.coverUrl, 76.dp)
+            Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text("${tracks.size} tracks", color = TextMuted, fontSize = 13.sp)
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
                 Button(
                     onClick = onPlayAll,
                     enabled = tracks.isNotEmpty(),
@@ -932,7 +992,7 @@ private fun PlaylistDetailScreen(
             }
         }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
 
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             itemsIndexed(tracks, key = { idx, t -> "${t.sourceId}_$idx" }) { idx, track ->
@@ -949,51 +1009,110 @@ private fun PlaylistDetailScreen(
 }
 
 @Composable
-private fun MiniPlayerBar(
-    track: Track,
-    isPlaying: Boolean,
-    isLoading: Boolean,
-    onTapBar: () -> Unit,
+private fun GlassPlayerBar(
+    playback: PlaybackSnapshot,
+    onOpenFocus: () -> Unit,
     onTogglePlay: () -> Unit,
+    onPrev: () -> Unit,
     onNext: () -> Unit,
+    onSeek: (Long) -> Unit,
+    onOpenQueue: () -> Unit,
 ) {
-    Row(
+    val track = playback.currentTrack
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 10.dp, vertical = 6.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(SurfaceGlass)
             .border(1.dp, BorderGlass, RoundedCornerShape(16.dp))
-            .clickable { onTapBar() }
             .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        VinylAlbumArt(
-            artworkUrl = track.thumbnailUrl,
-            isPlaying = isPlaying,
-            sleeveSize = 44.dp,
-            rotationSeconds = 6,
-            cornerRadius = 8.dp,
-        )
-        Spacer(Modifier.width(if (isPlaying) 22.dp else 12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(track.title, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(track.artist, color = TextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        if (isLoading) {
-            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = AccentGreen)
-            Spacer(Modifier.width(10.dp))
-        } else {
-            IconButton(onClick = onTogglePlay) {
-                Icon(
-                    if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = "Play/Pause",
-                    tint = TextPrimary,
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable(enabled = track != null) { onOpenFocus() },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                VinylAlbumArt(
+                    artworkUrl = track?.thumbnailUrl,
+                    isPlaying = playback.isPlaying,
+                    sleeveSize = 44.dp,
+                    rotationSeconds = 6,
+                    cornerRadius = 8.dp,
                 )
+                Spacer(Modifier.width(if (playback.isPlaying) 22.dp else 12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        track?.title ?: "Nothing playing",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        track?.artist ?: "Search a track to start",
+                        color = TextMuted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            IconButton(onClick = onPrev, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", tint = TextPrimary)
+            }
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+                    .clickable { onTogglePlay() },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (playback.isLoading) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.Black)
+                } else {
+                    Icon(
+                        if (playback.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = "Play/Pause",
+                        tint = Color.Black,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+            IconButton(onClick = onNext, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Rounded.SkipNext, contentDescription = "Next", tint = TextPrimary)
+            }
+            IconButton(onClick = onOpenQueue, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = "Queue", tint = TextMuted, modifier = Modifier.size(20.dp))
             }
         }
-        IconButton(onClick = onNext) {
-            Icon(Icons.Rounded.SkipNext, contentDescription = "Next", tint = TextPrimary)
+
+        if (track != null) {
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(formatTimeMs(playback.positionMs), fontSize = 10.sp, color = TextMuted)
+                Spacer(Modifier.width(6.dp))
+                WaveTimeline(
+                    positionMs = playback.positionMs,
+                    durationMs = playback.durationMs,
+                    isPlaying = playback.isPlaying,
+                    onSeek = onSeek,
+                    modifier = Modifier.weight(1f),
+                    height = 28.dp,
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(formatTimeMs(playback.durationMs), fontSize = 10.sp, color = TextMuted)
+            }
         }
     }
 }
@@ -1046,7 +1165,7 @@ private fun FocusModeScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconButton(onClick = onClose) {
-                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Close", tint = TextPrimary, modifier = Modifier.size(30.dp))
+                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Library", tint = TextPrimary, modifier = Modifier.size(30.dp))
                 }
                 Text("Now Playing", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextMuted)
                 IconButton(onClick = onOpenQueue) {
@@ -1059,7 +1178,7 @@ private fun FocusModeScreen(
             VinylAlbumArt(
                 artworkUrl = track?.thumbnailUrl,
                 isPlaying = playback.isPlaying,
-                sleeveSize = 208.dp,
+                sleeveSize = 204.dp,
                 rotationSeconds = 9,
                 cornerRadius = 16.dp,
             )
@@ -1084,15 +1203,26 @@ private fun FocusModeScreen(
                 textAlign = TextAlign.Center,
             )
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(12.dp))
 
+            // BORDERLESS floating synced lyrics with smooth top & bottom fade mask (matches Windows .exe!)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0x18FFFFFF))
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                    .drawWithContent {
+                        drawContent()
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                0.0f to Color.Transparent,
+                                0.16f to Color.Black,
+                                0.84f to Color.Black,
+                                1.0f to Color.Transparent,
+                            ),
+                            blendMode = BlendMode.DstIn,
+                        )
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 if (lyrics.isEmpty()) {
@@ -1102,15 +1232,15 @@ private fun FocusModeScreen(
                         state = lyricsListState,
                         modifier = Modifier.fillMaxSize(),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        contentPadding = PaddingValues(vertical = 28.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        contentPadding = PaddingValues(vertical = 36.dp, horizontal = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         itemsIndexed(lyrics) { idx, line ->
                             val isActive = idx == activeLyricIdx
                             Text(
                                 text = line.text,
-                                color = if (isActive) Color.White else Color(0x77FFFFFF),
-                                fontSize = if (isActive) 19.sp else 15.sp,
+                                color = if (isActive) Color.White else Color(0x66FFFFFF),
+                                fontSize = if (isActive) 20.sp else 16.sp,
                                 fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Medium,
                                 textAlign = TextAlign.Center,
                                 modifier = Modifier
@@ -1125,7 +1255,7 @@ private fun FocusModeScreen(
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1193,17 +1323,12 @@ private fun FocusModeScreen(
                 }
             }
 
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(4.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-            ) {
-                TextButton(onClick = onAddToPlaylist) {
-                    Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, tint = TextMuted)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Add to Playlist", color = TextMuted, fontSize = 13.sp)
-                }
+            TextButton(onClick = onAddToPlaylist) {
+                Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, tint = TextMuted)
+                Spacer(Modifier.width(6.dp))
+                Text("Add to Playlist", color = TextMuted, fontSize = 13.sp)
             }
         }
     }
