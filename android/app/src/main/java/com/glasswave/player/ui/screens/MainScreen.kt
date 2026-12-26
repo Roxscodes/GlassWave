@@ -113,6 +113,7 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -832,8 +833,14 @@ private fun AmbientBackdrop(artworkUrl: String?) {
                 model = artworkUrl,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize().blur(48.dp),
-                alpha = 0.30f,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = 1.26f
+                        scaleY = 1.26f
+                    }
+                    .blur(92.dp),
+                alpha = 0.56f,
             )
         }
         Box(
@@ -842,9 +849,9 @@ private fun AmbientBackdrop(artworkUrl: String?) {
                 .background(
                     Brush.verticalGradient(
                         colors = listOf(
-                            Color(0x990A0C12),
-                            Color(0xD90A0C12),
-                            Color(0xF5080A0F),
+                            Color(0x7A080A10),
+                            Color(0xB8080A10),
+                            Color(0xEB07090F),
                         )
                     )
                 )
@@ -1182,7 +1189,7 @@ private fun FocusModeScreen(
     val lyricsListState = rememberLazyListState()
     LaunchedEffect(activeLyricIdx) {
         if (activeLyricIdx >= 0 && lyrics.isNotEmpty()) {
-            lyricsListState.animateScrollToItem((activeLyricIdx - 1).coerceAtLeast(0))
+            lyricsListState.animateScrollToItem(activeLyricIdx)
         }
     }
 
@@ -1283,15 +1290,15 @@ private fun FocusModeScreen(
                     LazyColumn(
                         state = lyricsListState,
                         modifier = Modifier.fillMaxSize(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        contentPadding = PaddingValues(vertical = 36.dp, horizontal = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        horizontalAlignment = Alignment.Start,
+                        contentPadding = PaddingValues(top = 24.dp, bottom = 140.dp, start = 4.dp, end = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
                         itemsIndexed(lyrics) { idx, line ->
                             val isActive = idx == activeLyricIdx
                             val isNear = activeLyricIdx >= 0 && abs(idx - activeLyricIdx) == 1
                             val scale by animateFloatAsState(
-                                targetValue = if (isActive) 1.07f else if (isNear) 0.98f else 0.93f,
+                                targetValue = if (isActive) 1.04f else if (isNear) 0.96f else 0.92f,
                                 animationSpec = spring(
                                     dampingRatio = Spring.DampingRatioNoBouncy,
                                     stiffness = Spring.StiffnessMediumLow,
@@ -1299,25 +1306,27 @@ private fun FocusModeScreen(
                                 label = "lyricScale",
                             )
                             val alpha by animateFloatAsState(
-                                targetValue = if (isActive) 1.0f else if (isNear) 0.62f else 0.36f,
+                                targetValue = if (isActive) 1.0f else if (isNear) 0.56f else 0.32f,
                                 animationSpec = tween(durationMillis = 280),
                                 label = "lyricAlpha",
                             )
                             val textColor by animateColorAsState(
-                                targetValue = if (isActive) Color.White else Color(0xD8E2E8F0),
+                                targetValue = if (isActive) Color.White else Color(0xDCE2E8F0),
                                 animationSpec = tween(durationMillis = 260),
                                 label = "lyricColor",
                             )
                             Text(
                                 text = line.text,
                                 color = textColor,
-                                fontSize = 19.sp,
-                                lineHeight = 26.sp,
-                                fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.SemiBold,
-                                textAlign = TextAlign.Center,
+                                fontSize = 25.sp,
+                                lineHeight = 33.sp,
+                                letterSpacing = (-0.4).sp,
+                                fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Bold,
+                                textAlign = TextAlign.Start,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .graphicsLayer {
+                                        transformOrigin = TransformOrigin(0f, 0.5f)
                                         scaleX = scale
                                         scaleY = scale
                                         this.alpha = alpha
@@ -1325,7 +1334,7 @@ private fun FocusModeScreen(
                                     .clickable(enabled = line.timeSecs != null) {
                                         line.timeSecs?.let { PlaybackEngine.seekTo((it * 1000f).toLong()) }
                                     }
-                                    .padding(vertical = 4.dp),
+                                    .padding(vertical = 3.dp),
                             )
                         }
                     }
@@ -1537,16 +1546,18 @@ private fun FocusBackgroundVideo(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    scaleX = 1.18f
-                    scaleY = 1.18f
-                    alpha = 0.72f
+                    scaleX = 1.32f
+                    scaleY = 1.32f
+                    alpha = 0.80f
                 },
             factory = { ctx ->
                 TextureView(ctx).apply {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        setRenderEffect(
-                            RenderEffect.createBlurEffect(48f, 48f, Shader.TileMode.CLAMP)
-                        )
+                        val density = ctx.resources.displayMetrics.density
+                        val radiusPx = (44f * density).coerceIn(80f, 150f)
+                        val blurPass1 = RenderEffect.createBlurEffect(radiusPx, radiusPx, Shader.TileMode.CLAMP)
+                        val blurPass2 = RenderEffect.createBlurEffect(radiusPx * 0.75f, radiusPx * 0.75f, Shader.TileMode.CLAMP)
+                        setRenderEffect(RenderEffect.createChainEffect(blurPass2, blurPass1))
                     }
                     videoPlayer.setVideoTextureView(this)
                 }
@@ -1561,9 +1572,9 @@ private fun FocusBackgroundVideo(
                 .background(
                     Brush.verticalGradient(
                         colors = listOf(
-                            Color(0x66080A0F),
-                            Color(0x88080A0F),
-                            Color(0xBB080A0F),
+                            Color(0x5206080E),
+                            Color(0x7806080E),
+                            Color(0xBA06080E),
                         )
                     )
                 )
