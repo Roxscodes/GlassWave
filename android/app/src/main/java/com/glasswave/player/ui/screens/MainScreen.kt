@@ -5,7 +5,6 @@ import android.graphics.Shader
 import android.os.Build
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
-import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -1484,7 +1483,7 @@ private fun PlaylistThumb(url: String?, size: androidx.compose.ui.unit.Dp) {
 }
 
 
-@OptIn(UnstableApi::class)
+@androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 private fun FocusBackgroundVideo(
     videoUrl: String,
