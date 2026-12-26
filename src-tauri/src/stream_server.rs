@@ -539,7 +539,8 @@ pub fn cache_full_track_async(agent: ureq::Agent, registry: StreamRegistry, sour
                         st.content_type = ct.clone();
                     }
                     st.total_len = Some(tot);
-                    st.data.reserve((tot as usize).saturating_sub(st.data.len()));
+                    let additional = (tot as usize).saturating_sub(st.data.len());
+                    st.data.reserve(additional);
                     cv.notify_all();
                 }
             } else if let Some(ref ct) = ct_header {
