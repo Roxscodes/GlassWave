@@ -10,8 +10,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
-const HEAD_PREBUFFER_BYTES: usize = 393_216; // 384 KB instant-start RAM buffer
-const PROXY_CHUNK_BYTES: u64 = 1_048_576; // 1 MB bounded range chunks for fast unthrottled CDN seeks
+const HEAD_PREBUFFER_BYTES: usize = 262_144; // 256 KB instant-start RAM buffer
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const PROXY_CHUNK_BYTES: u64 = 393_216; // 384 KB low-latency chunks on mobile
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const PROXY_CHUNK_BYTES: u64 = 524_288; // 512 KB bounded range chunks on desktop
 const MAX_FULL_CACHE_BYTES: u64 = 32 * 1024 * 1024; // Cache full tracks up to 32 MB in RAM for <1 ms seeking
 const MAX_FULL_CACHED_TRACKS: usize = 3;
 
@@ -23,6 +26,17 @@ pub struct HeadChunk {
     pub total_len: u64,
     pub content_type: String,
 }
+
+#[derive(Debug)]
+pub struct ProgressiveState {
+    pub data: Vec<u8>,
+    pub total_len: Option<u64>,
+    pub content_type: String,
+    pub done: bool,
+    pub failed: bool,
+}
+
+pub type ProgressiveCache = Arc<(Mutex<ProgressiveState>, Condvar)>;
 
 #[derive(Debug, Clone)]
 pub struct FullAudioCache {
@@ -37,6 +51,7 @@ pub struct UpstreamEntry {
     pub content_type: Option<String>,
     pub http_headers: HashMap<String, String>,
     pub head_chunk: Option<HeadChunk>,
+    pub progressive: Option<ProgressiveCache>,
     pub full_audio: Option<FullAudioCache>,
     pub expires_at: Instant,
 }
@@ -147,6 +162,7 @@ pub fn put_upstream(
                 content_type,
                 http_headers,
                 head_chunk: None,
+                progressive: None,
                 full_audio: existing_full,
                 expires_at: Instant::now() + Duration::from_secs(45 * 60),
             },
@@ -288,51 +304,114 @@ pub fn warm_head_chunk(agent: &ureq::Agent, registry: &StreamRegistry, source_id
     }
 }
 
-/// Downloads the actively playing track into RAM in fast 1 MB bounded chunks so
-/// scrubbing forward or backward anywhere on the timeline resolves in <1 ms.
-/// Automatically cancels if the user switches to a different track.
+/// Downloads the actively playing track into a shared progressive RAM buffer in bounded chunks.
+/// Each completed chunk is immediately readable by `<audio>` via `handle_proxy` (eliminating
+/// duplicate competing CDN downloads and mid-song stalls) and promotes into `full_audio` on completion.
 pub fn cache_full_track_async(agent: ureq::Agent, registry: StreamRegistry, source_id: String) {
     let my_gen = ACTIVE_CACHE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
 
-    thread::spawn(move || {
-        let Some(entry) = get_upstream(&registry, &source_id) else {
+    // Set up progressive cache synchronously BEFORE spawning so the very first `<audio>` Range
+    // request shares this exact download instead of racing with a duplicate connection.
+    let prog_opt: Option<(UpstreamEntry, ProgressiveCache)> = {
+        let Ok(mut map) = registry.lock() else {
             return;
         };
-        if entry.full_audio.is_some() {
+        // Mark any previous progressive cache on other tracks as stopped
+        for (k, v) in map.iter_mut() {
+            if k != &source_id {
+                if let Some(prev) = v.progressive.take() {
+                    let (lk, cv) = &*prev;
+                    if let Ok(mut st) = lk.lock() {
+                        if !st.done {
+                            st.failed = true;
+                        }
+                        cv.notify_all();
+                    }
+                }
+            }
+        }
+        let Some(existing) = map.get_mut(&source_id) else {
+            return;
+        };
+        if existing.full_audio.is_some() || existing.expires_at <= Instant::now() {
             return;
         }
+        if let Some(ref existing_prog) = existing.progressive {
+            let (lk, _) = &**existing_prog;
+            if let Ok(st) = lk.lock() {
+                if !st.failed && !st.done {
+                    return;
+                }
+            }
+        }
 
-        let mut total_len: Option<u64> = entry.head_chunk.as_ref().map(|h| h.total_len);
-        let mut content_type = entry
+        let init_total = existing.head_chunk.as_ref().map(|h| h.total_len);
+        if let Some(tot) = init_total {
+            if tot == 0 || tot > MAX_FULL_CACHE_BYTES {
+                return;
+            }
+        }
+        let init_ct = existing
             .head_chunk
             .as_ref()
             .map(|h| h.content_type.clone())
-            .or(entry.content_type.clone())
+            .or_else(|| existing.content_type.clone())
             .unwrap_or_else(|| "audio/mp4".to_string());
+        let mut init_data = Vec::new();
+        if let Some(ref hc) = existing.head_chunk {
+            init_data.extend_from_slice(&hc.data);
+        }
 
-        let mut buf: Vec<u8> = match &entry.head_chunk {
-            Some(hc) => {
-                if hc.total_len == 0 || hc.total_len > MAX_FULL_CACHE_BYTES {
-                    return;
+        let prog: ProgressiveCache = Arc::new((
+            Mutex::new(ProgressiveState {
+                data: init_data,
+                total_len: init_total,
+                content_type: init_ct,
+                done: false,
+                failed: false,
+            }),
+            Condvar::new(),
+        ));
+        existing.progressive = Some(prog.clone());
+        Some((existing.clone(), prog))
+    };
+
+    let Some((entry, prog)) = prog_opt else {
+        return;
+    };
+
+    thread::spawn(move || {
+        let mark_failed = |p: &ProgressiveCache| {
+            let (lk, cv) = &**p;
+            if let Ok(mut st) = lk.lock() {
+                if !st.done {
+                    st.failed = true;
                 }
-                let mut v = Vec::with_capacity(hc.total_len as usize);
-                v.extend_from_slice(&hc.data);
-                v
+                cv.notify_all();
             }
-            None => Vec::new(),
+        };
+
+        let mut total_len: Option<u64> = {
+            let (lk, _) = &*prog;
+            lk.lock().ok().and_then(|s| s.total_len)
+        };
+        let mut current_len: u64 = {
+            let (lk, _) = &*prog;
+            lk.lock().ok().map(|s| s.data.len() as u64).unwrap_or(0)
         };
 
         loop {
             if ACTIVE_CACHE_GEN.load(Ordering::Relaxed) != my_gen {
+                mark_failed(&prog);
                 return;
             }
             if let Some(tot) = total_len {
-                if buf.len() as u64 >= tot {
+                if current_len >= tot {
                     break;
                 }
             }
 
-            let start = buf.len() as u64;
+            let start = current_len;
             let end = match total_len {
                 Some(tot) => (start + PROXY_CHUNK_BYTES - 1).min(tot.saturating_sub(1)),
                 None => start + PROXY_CHUNK_BYTES - 1,
@@ -343,6 +422,7 @@ pub fn cache_full_track_async(agent: ureq::Agent, registry: StreamRegistry, sour
             let mut full_200_done = false;
             for attempt in 0..3u8 {
                 if ACTIVE_CACHE_GEN.load(Ordering::Relaxed) != my_gen {
+                    mark_failed(&prog);
                     return;
                 }
                 if attempt > 0 {
@@ -363,12 +443,11 @@ pub fn cache_full_track_async(agent: ureq::Agent, registry: StreamRegistry, sour
                 };
                 let status = resp.status();
                 if status != 206 && status != 200 {
+                    mark_failed(&prog);
                     return;
                 }
 
-                if let Some(ct) = resp.header("Content-Type") {
-                    content_type = ct.to_string();
-                }
+                let ct_header = resp.header("Content-Type").map(|s| s.to_string());
 
                 if total_len.is_none() {
                     let parsed_tot = resp
@@ -384,16 +463,18 @@ pub fn cache_full_track_async(agent: ureq::Agent, registry: StreamRegistry, sour
                             }
                         });
                     let Some(tot) = parsed_tot else {
+                        mark_failed(&prog);
                         return;
                     };
                     if tot == 0 || tot > MAX_FULL_CACHE_BYTES {
+                        mark_failed(&prog);
                         return;
                     }
                     total_len = Some(tot);
-                    buf.reserve((tot as usize).saturating_sub(buf.len()));
                 }
 
                 if status == 200 && start > 0 {
+                    mark_failed(&prog);
                     return;
                 }
 
@@ -422,15 +503,29 @@ pub fn cache_full_track_async(agent: ureq::Agent, registry: StreamRegistry, sour
                 }
                 if let Some(exp) = expected_len {
                     if chunk_buf.len() < exp {
-                        // Upstream socket truncated this chunk mid-body; retry cleanly
                         continue;
                     }
                 }
-                if (buf.len() + chunk_buf.len()) as u64 > MAX_FULL_CACHE_BYTES {
+                if current_len + chunk_buf.len() as u64 > MAX_FULL_CACHE_BYTES {
+                    mark_failed(&prog);
                     return;
                 }
 
-                buf.extend_from_slice(&chunk_buf);
+                // Publish chunk immediately to the shared progressive buffer & wake any waiting reader
+                let (lk, cv) = &*prog;
+                if let Ok(mut st) = lk.lock() {
+                    if let Some(ct) = ct_header {
+                        st.content_type = ct;
+                    }
+                    st.total_len = total_len;
+                    st.data.extend_from_slice(&chunk_buf);
+                    current_len = st.data.len() as u64;
+                    cv.notify_all();
+                } else {
+                    mark_failed(&prog);
+                    return;
+                }
+
                 chunk_ok = true;
                 if status == 200 {
                     full_200_done = true;
@@ -439,6 +534,7 @@ pub fn cache_full_track_async(agent: ureq::Agent, registry: StreamRegistry, sour
             }
 
             if !chunk_ok {
+                mark_failed(&prog);
                 return;
             }
             if full_200_done {
@@ -447,25 +543,46 @@ pub fn cache_full_track_async(agent: ureq::Agent, registry: StreamRegistry, sour
         }
 
         if ACTIVE_CACHE_GEN.load(Ordering::Relaxed) != my_gen {
+            mark_failed(&prog);
             return;
         }
         let Some(tot) = total_len else {
+            mark_failed(&prog);
             return;
         };
-        if buf.len() as u64 != tot {
+
+        // Finalize progressive cache and promote into full_audio
+        let final_buf_and_ct: Option<(Vec<u8>, String)> = {
+            let (lk, cv) = &*prog;
+            if let Ok(mut st) = lk.lock() {
+                if st.data.len() as u64 == tot {
+                    st.done = true;
+                    cv.notify_all();
+                    Some((std::mem::take(&mut st.data), st.content_type.clone()))
+                } else {
+                    st.failed = true;
+                    cv.notify_all();
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        let Some((final_buf, final_ct)) = final_buf_and_ct else {
             return;
-        }
+        };
 
         if let Ok(mut map) = registry.lock() {
             if let Some(existing) = map.get_mut(&source_id) {
                 existing.full_audio = Some(FullAudioCache {
-                    data: Arc::new(buf),
-                    content_type,
+                    data: Arc::new(final_buf),
+                    content_type: final_ct,
                     cached_at: Instant::now(),
                 });
+                existing.progressive = None;
             }
 
-            // Keep at most MAX_FULL_CACHED_TRACKS full RAM buffers to keep memory lightweight
             let mut cached_keys: Vec<(String, Instant)> = map
                 .iter()
                 .filter_map(|(k, v)| v.full_audio.as_ref().map(|fa| (k.clone(), fa.cached_at)))
@@ -728,7 +845,130 @@ fn handle_proxy(
         return;
     }
 
-    // 2. Instant RAM fast-path for initial range requests when head_chunk is pre-buffered
+    // 2. Shared progressive RAM fast-path: serves immediately from the active downloader buffer
+    //    (waiting briefly if `<audio>` is right at the leading edge) so we never race YouTube with
+    //    duplicate competing connections or stall between chunks.
+    if let (Some(ref prog), Some(ref range_val)) = (&entry.progressive, &range_header) {
+        enum ProgHit {
+            Promoted,
+            Slice {
+                data: Vec<u8>,
+                start: u64,
+                end: u64,
+                total: u64,
+                content_type: String,
+            },
+            Miss,
+        }
+
+        let req_start = range_val
+            .strip_prefix("bytes=")
+            .and_then(|s| s.split('-').next())
+            .and_then(|s| s.parse::<u64>().ok());
+
+        let hit = if let Some(start) = req_start {
+            let (lk, cv) = &**prog;
+            let deadline = Instant::now() + Duration::from_secs(6);
+            if let Ok(mut st) = lk.lock() {
+                while !st.done
+                    && !st.failed
+                    && (st.data.len() as u64 <= start || st.total_len.is_none())
+                    && start <= (st.data.len() as u64).saturating_add(PROXY_CHUNK_BYTES)
+                {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (ng, wr) = cv
+                        .wait_timeout(st, rem)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    st = ng;
+                    if wr.timed_out() {
+                        break;
+                    }
+                }
+
+                if st.done {
+                    ProgHit::Promoted
+                } else if let Some(tot) = st.total_len {
+                    if start < st.data.len() as u64 {
+                        if let Some((s, e)) = parse_range(range_val, tot) {
+                            let avail = st.data.len() as u64;
+                            let serve_end = e
+                                .min(avail - 1)
+                                .min(s.saturating_add(PROXY_CHUNK_BYTES - 1));
+                            ProgHit::Slice {
+                                data: st.data[(s as usize)..=(serve_end as usize)].to_vec(),
+                                start: s,
+                                end: serve_end,
+                                total: tot,
+                                content_type: st.content_type.clone(),
+                            }
+                        } else {
+                            ProgHit::Miss
+                        }
+                    } else {
+                        ProgHit::Miss
+                    }
+                } else {
+                    ProgHit::Miss
+                }
+            } else {
+                ProgHit::Miss
+            }
+        } else {
+            ProgHit::Miss
+        };
+
+        match hit {
+            ProgHit::Promoted => {
+                if let Some(fresh_entry) = get_upstream(registry, source_id) {
+                    if let Some(ref fa) = fresh_entry.full_audio {
+                        respond_ram_slice(
+                            request,
+                            &fa.data,
+                            fa.data.len() as u64,
+                            &fa.content_type,
+                            Some(range_val.as_str()),
+                            cors,
+                        );
+                        return;
+                    }
+                }
+            }
+            ProgHit::Slice {
+                data,
+                start,
+                end,
+                total,
+                content_type,
+            } => {
+                let cr_val = format!("bytes {start}-{end}/{total}");
+                let cache_hdr = Header::from_bytes(
+                    &b"Cache-Control"[..],
+                    &b"private, max-age=3600"[..],
+                )
+                .unwrap();
+                let accept_ranges =
+                    Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap();
+                let mut resp = Response::from_data(data)
+                    .with_status_code(StatusCode(206))
+                    .with_header(cors)
+                    .with_header(accept_ranges)
+                    .with_header(cache_hdr);
+                if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes()) {
+                    resp = resp.with_header(h);
+                }
+                if let Ok(h) = Header::from_bytes(&b"Content-Range"[..], cr_val.as_bytes()) {
+                    resp = resp.with_header(h);
+                }
+                let _ = request.respond(resp);
+                return;
+            }
+            ProgHit::Miss => {}
+        }
+    }
+
+    // 3. Instant RAM fast-path for initial range requests when head_chunk is pre-buffered
     if let (Some(ref hc), Some(ref range_val)) = (&entry.head_chunk, &range_header) {
         if let Some((start, _)) = parse_range(range_val, hc.total_len) {
             if start < hc.data.len() as u64 {

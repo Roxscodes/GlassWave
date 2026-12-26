@@ -2165,17 +2165,24 @@ body.has-track.is-playing .np-cover-wrap {
     display: none !important;
   }
 
+  /* Lighter GPU blur on mobile WebView to prevent frame drops and audio stalls */
+  .glass-panel {
+    backdrop-filter: blur(12px) saturate(125%);
+    -webkit-backdrop-filter: blur(12px) saturate(125%);
+  }
+
+  /* Neutral dark scrim BELOW the drawers (no blue blur covering the panels) */
   .mobile-drawer-backdrop {
     display: block;
     position: fixed;
     inset: 0;
-    z-index: 42;
-    background: rgba(4, 6, 12, 0.62);
-    backdrop-filter: blur(6px);
-    -webkit-backdrop-filter: blur(6px);
+    z-index: 58;
+    background: rgba(0, 0, 0, 0.56);
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
     opacity: 0;
     pointer-events: none;
-    transition: opacity 0.24s ease;
+    transition: opacity 0.22s ease;
   }
 
   body.mobile-nav-open .mobile-drawer-backdrop,
@@ -2184,7 +2191,9 @@ body.has-track.is-playing .np-cover-wrap {
     pointer-events: auto;
   }
 
+  /* CRITICAL: z-index: auto releases .sidebar & .side-drawer from .app-shell's z-index: 1 stacking context */
   .app-shell {
+    z-index: auto !important;
     display: flex;
     flex-direction: column;
     height: calc(100vh - 118px - env(safe-area-inset-bottom, 0px));
@@ -2192,35 +2201,58 @@ body.has-track.is-playing .np-cover-wrap {
     gap: 0;
   }
 
-  .sidebar {
+  .sidebar,
+  body.focus-mode .sidebar {
     position: fixed !important;
-    top: 0;
-    bottom: 0;
-    left: 0;
+    top: 0 !important;
+    bottom: 0 !important;
+    left: 0 !important;
     width: min(82vw, 300px);
-    z-index: 52;
+    z-index: 62 !important;
     border-radius: 0 16px 16px 0 !important;
     padding: calc(16px + env(safe-area-inset-top, 0px)) 12px calc(16px + env(safe-area-inset-bottom, 0px));
-    background: rgba(14, 17, 24, 0.96) !important;
-    transform: translateX(-105%);
-    transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+    background: #12151d !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    transform: translateX(-105%) !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+    transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
   }
 
-  body.mobile-nav-open .sidebar {
+  body.mobile-nav-open .sidebar,
+  body.focus-mode.mobile-nav-open .sidebar {
     transform: translateX(0) !important;
+    opacity: 1 !important;
+    pointer-events: auto !important;
   }
 
-  .side-drawer {
+  .side-drawer,
+  body.focus-mode .side-drawer {
+    display: flex !important;
     position: fixed !important;
-    top: 0;
-    bottom: 0;
-    right: 0;
+    top: 0 !important;
+    bottom: 0 !important;
+    right: 0 !important;
     width: min(88vw, 340px);
-    z-index: 55;
+    z-index: 65 !important;
     border-radius: 16px 0 0 16px !important;
     padding-top: env(safe-area-inset-top, 0px);
     padding-bottom: env(safe-area-inset-bottom, 0px);
-    background: rgba(14, 17, 24, 0.96) !important;
+    background: #12151d !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    transform: translateX(105%) !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+    transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+  }
+
+  body.mobile-drawer-open .side-drawer,
+  body.focus-mode.mobile-drawer-open .side-drawer {
+    transform: translateX(0) !important;
+    opacity: 1 !important;
+    pointer-events: auto !important;
   }
 
   .main-pane {
@@ -2383,6 +2415,14 @@ body.has-track.is-playing .np-cover-wrap {
 
   .focus-stage {
     padding: calc(56px + env(safe-area-inset-top, 0px)) 16px calc(16px + env(safe-area-inset-bottom, 0px)) !important;
+    background: rgba(8, 10, 14, 0.80) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  .focus-bg-video {
+    filter: blur(16px) saturate(125%) brightness(0.65);
+    transform: scale(1.10) translateZ(0);
   }
 
   .focus-exit-btn {

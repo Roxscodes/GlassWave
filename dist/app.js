@@ -205,10 +205,23 @@ async function recoverStalledAudio(reason) {
   }
 }
 
+const isMobileWebView = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || "");
+
+document.addEventListener("visibilitychange", () => {
+  lastAudioProgressAt = performance.now();
+  if (!document.hidden && !audio.paused) {
+    startVisualizerLoop();
+    startLyricLoop();
+  }
+});
+
 function startAudioWatchdog() {
   if (audioWatchdogTimer) return;
   audioWatchdogTimer = setInterval(() => {
-    if (!audio.src || audio.paused || audio.ended) return;
+    if (document.hidden || !audio.src || audio.paused || audio.ended) {
+      lastAudioProgressAt = performance.now();
+      return;
+    }
     if (pendingSeekTime !== null || scrubState.canvas || isRecoveringAudio) {
       lastAudioProgressAt = performance.now();
       return;
@@ -231,16 +244,17 @@ function startAudioWatchdog() {
       return;
     }
 
-    // Audio is not advancing — pause background video immediately if stalled > 1.2s
-    if (now - lastAudioProgressAt > 1200 && focusBgVideo && !focusBgVideo.paused) {
+    // Audio is not advancing — pause background video immediately if stalled > 1.5s
+    if (now - lastAudioProgressAt > 1500 && focusBgVideo && !focusBgVideo.paused) {
       focusBgVideo.pause();
     }
 
-    // Auto-recover if audio stays frozen for > 3.5s
-    if (now - lastAudioProgressAt > 3500) {
+    // Auto-recover only after genuine prolonged freeze (7s on mobile, 4.5s on desktop)
+    const stallThreshold = isMobileWebView ? 7000 : 4500;
+    if (now - lastAudioProgressAt > stallThreshold) {
       recoverStalledAudio("watchdog-freeze");
     }
-  }, 850);
+  }, 1000);
 }
 
 function clearFocusVideo() {
@@ -575,13 +589,19 @@ const WAVE_THEMES = {
 };
 
 function initAudioVisualizer() {
+  // On Android/mobile WebView, routing <audio> through AudioContext.createMediaElementSource
+  // moves audio off Android's hardware AudioTrack pipeline and causes frequent stalls/freezes.
+  // Keep native direct audio output on mobile and use organic wave motion instead.
+  if (isMobileWebView) {
+    return;
+  }
   if (audioCtx) {
     if (audioCtx.state === "suspended") audioCtx.resume();
     return;
   }
   const Ctx = window.AudioContext || window.webkitAudioContext;
   try {
-    audioCtx = new Ctx({ latencyHint: "interactive" });
+    audioCtx = new Ctx({ latencyHint: "playback" });
   } catch {
     audioCtx = new Ctx();
   }
@@ -771,19 +791,49 @@ function startVisualizerLoop() {
   if (rafId) return;
   const barCanvas = document.getElementById("eqCanvas");
   const focusCanvas = document.getElementById("focusWaveCanvas");
+  let lastMobilePaint = 0;
 
   function frame(now) {
+    if (document.hidden) {
+      rafId = null;
+      return;
+    }
+    if (isMobileWebView && now - lastMobilePaint < 33) {
+      if (!audio.paused) {
+        rafId = requestAnimationFrame(frame);
+      } else {
+        rafId = null;
+      }
+      return;
+    }
+    lastMobilePaint = now;
+
     if (analyser && !audio.paused) {
       analyser.getByteFrequencyData(freqData);
       analyser.getByteTimeDomainData(timeData);
     }
 
+    const tSec = now * 0.0024;
     let anyActive = false;
     for (let i = 0; i < SPEC_POINTS; i++) {
       const norm = i / (SPEC_POINTS - 1);
       const distCenter = Math.abs(norm - 0.5) * 2;
-      const binIdx = Math.min(freqData ? freqData.length - 1 : 0, Math.floor(1 + Math.pow(distCenter, 1.25) * 38));
-      const raw = analyser && !audio.paused ? (freqData[binIdx] / 255) : 0;
+      let raw = 0;
+      if (!audio.paused) {
+        if (analyser && freqData) {
+          const binIdx = Math.min(freqData.length - 1, Math.floor(1 + Math.pow(distCenter, 1.25) * 38));
+          raw = freqData[binIdx] / 255;
+        } else {
+          // Smooth organic liquid-wave motion when running direct native audio on Android
+          const env = 0.25 + 0.75 * Math.pow(Math.sin(norm * Math.PI), 0.75);
+          const wave =
+            0.34 +
+            0.22 * Math.sin(norm * 10.5 - tSec * 1.9) +
+            0.16 * Math.sin(norm * 19.0 + tSec * 2.8) +
+            0.12 * Math.cos(norm * 6.0 - tSec * 1.1);
+          raw = Math.max(0.08, Math.min(0.82, wave * env));
+        }
+      }
       const target = Math.pow(raw, 1.1);
       smoothedSpec[i] = target > smoothedSpec[i]
         ? smoothedSpec[i] * 0.38 + target * 0.62
@@ -1916,6 +1966,12 @@ function toggleDrawer(tab) {
     state.drawerTab = tab;
   }
   sideDrawer.classList.toggle("hidden", !state.drawerOpen);
+  if (window.innerWidth <= 820) {
+    document.body.classList.toggle("mobile-drawer-open", state.drawerOpen);
+    if (state.drawerOpen) {
+      document.body.classList.remove("mobile-nav-open");
+    }
+  }
   document.getElementById("lyricsToggleBtn").classList.toggle("active", state.drawerOpen && state.drawerTab === "lyrics");
   document.getElementById("queueToggleBtn").classList.toggle("active", state.drawerOpen && state.drawerTab === "queue");
   document.querySelectorAll(".drawer-tab").forEach(t => t.classList.toggle("active", t.dataset.drawer === state.drawerTab));
@@ -2561,7 +2617,11 @@ function setFocusMode(enabled) {
   document.body.classList.toggle("focus-mode", enabled);
   document.getElementById("focusStage")?.setAttribute("aria-hidden", String(!enabled));
   if (!enabled) {
-    document.body.classList.remove("reveal-left", "reveal-right", "reveal-bottom");
+    document.body.classList.remove("reveal-left", "reveal-right", "reveal-bottom", "mobile-nav-open", "mobile-drawer-open");
+    if (window.innerWidth <= 820 && state.drawerOpen) {
+      state.drawerOpen = false;
+      sideDrawer?.classList.add("hidden");
+    }
     focusBgVideo?.pause();
   } else {
     lyricScroll.focus.initialized = false;
@@ -2674,10 +2734,17 @@ document.getElementById("mobileMenuBtn")?.addEventListener("click", () => {
 document.getElementById("mobileDrawerBackdrop")?.addEventListener("click", closeMobileOverlays);
 
 document.getElementById("focusQueueBtn")?.addEventListener("click", () => {
+  const isOpen = document.body.classList.contains("mobile-drawer-open");
+  if (isOpen) {
+    closeMobileOverlays();
+    return;
+  }
   state.drawerTab = "queue";
   state.drawerOpen = true;
   sideDrawer?.classList.remove("hidden");
+  document.querySelectorAll(".drawer-tab").forEach(t => t.classList.toggle("active", t.dataset.drawer === "queue"));
   renderDrawer();
+  document.body.classList.remove("mobile-nav-open");
   document.body.classList.add("mobile-drawer-open");
 });
 

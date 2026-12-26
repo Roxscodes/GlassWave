@@ -886,7 +886,7 @@ fn fetch_innertube_player(video_id: &str) -> Result<(serde_json::Value, String, 
     let cpn = generate_cpn();
     let clients: [(&str, serde_json::Value, &str); 3] = [
         (
-            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
             serde_json::json!({
                 "videoId": video_id,
                 "cpn": cpn,
@@ -894,16 +894,19 @@ fn fetch_innertube_player(video_id: &str) -> Result<(serde_json::Value, String, 
                 "racyCheckOk": true,
                 "context": {
                     "client": {
-                        "clientName": "VISIONOS",
-                        "clientVersion": "1.02",
-                        "osName": "visionOS",
-                        "osVersion": "2.0",
+                        "clientName": "ANDROID_VR",
+                        "clientVersion": "1.60.19",
+                        "deviceMake": "Oculus",
+                        "deviceModel": "Quest 3",
+                        "osName": "Android",
+                        "osVersion": "12L",
+                        "androidSdkVersion": 32,
                         "hl": "en",
                         "gl": "US"
                     }
                 }
             }),
-            "com.google.ios.youtube/21.03.2 (RealityDevice14,1; U; CPU visionOS 2_0 like Mac OS X;)",
+            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
         ),
         (
             "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
@@ -928,7 +931,7 @@ fn fetch_innertube_player(video_id: &str) -> Result<(serde_json::Value, String, 
             "com.google.ios.youtube/21.03.2 (iPhone16,2; U; CPU iOS 18_7_2 like Mac OS X;)",
         ),
         (
-            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
             serde_json::json!({
                 "videoId": video_id,
                 "cpn": cpn,
@@ -936,19 +939,16 @@ fn fetch_innertube_player(video_id: &str) -> Result<(serde_json::Value, String, 
                 "racyCheckOk": true,
                 "context": {
                     "client": {
-                        "clientName": "ANDROID_VR",
-                        "clientVersion": "1.56.21",
-                        "deviceMake": "Oculus",
-                        "deviceModel": "Quest 3",
-                        "osName": "Android",
-                        "osVersion": "12L",
-                        "androidSdkVersion": 32,
+                        "clientName": "VISIONOS",
+                        "clientVersion": "1.02",
+                        "osName": "visionOS",
+                        "osVersion": "2.0",
                         "hl": "en",
                         "gl": "US"
                     }
                 }
             }),
-            "com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            "com.google.ios.youtube/21.03.2 (RealityDevice14,1; U; CPU visionOS 2_0 like Mac OS X;)",
         ),
     ];
 
