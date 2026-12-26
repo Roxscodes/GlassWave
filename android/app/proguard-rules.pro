@@ -1,0 +1,3 @@
+-keep class com.glasswave.player.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**

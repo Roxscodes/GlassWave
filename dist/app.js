@@ -209,9 +209,12 @@ const isMobileWebView = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || 
 
 document.addEventListener("visibilitychange", () => {
   lastAudioProgressAt = performance.now();
-  if (!document.hidden && !audio.paused) {
+  if (document.hidden) {
+    focusBgVideo?.pause();
+  } else if (!audio.paused) {
     startVisualizerLoop();
     startLyricLoop();
+    updateFocusVideoPlayback();
   }
 });
 
@@ -320,7 +323,7 @@ function syncFocusVideoTime(targetSec, force = false) {
 
 function updateFocusVideoPlayback() {
   if (!focusBgVideo) return;
-  if (!state.focusMode || !currentVideoUrl) {
+  if (document.hidden || !state.focusMode || !currentVideoUrl) {
     clearTimeout(videoLoadDelayTimer);
     videoLoadDelayTimer = null;
     focusBgVideo.pause();
@@ -1067,11 +1070,14 @@ async function playTrack(track, listContext = null) {
   await startCurrentTrack();
 }
 
+let isSwitchingTrack = false;
+
 async function startCurrentTrack() {
   const track = state.queue[state.currentIndex];
   if (!track) return;
 
   const myReq = ++playRequestId;
+  isSwitchingTrack = true;
   cancelPendingSeek();
   clearFocusVideo();
   audio.pause();
@@ -1096,6 +1102,7 @@ async function startCurrentTrack() {
     currentVideoUrl = ready.video_url || null;
     audio.src = ready.stream_url;
     await audio.play();
+    isSwitchingTrack = false;
     clearTimeout(loadingToastTimer);
     if (myReq !== playRequestId) return;
     toastEl.classList.add("hidden");
@@ -1117,6 +1124,7 @@ async function startCurrentTrack() {
     if (state.drawerOpen && state.drawerTab === "queue") renderDrawer();
     renderMainView();
   } catch (err) {
+    isSwitchingTrack = false;
     clearTimeout(loadingToastTimer);
     if (myReq !== playRequestId) return;
     showToast(`Playback failed: ${err}`, 4500);
@@ -1187,8 +1195,56 @@ function updateNowPlayingUI(track) {
   updateMediaSessionMetadata(track);
 }
 
+function syncAndroidNativeMedia(forceMetadata = false) {
+  const bridge = window.GlassWaveAndroid;
+  if (!bridge) return;
+  const track = state.queue[state.currentIndex];
+  const playing = !audio.paused && !audio.ended;
+  const posMs = Number.isFinite(audio.currentTime) ? Math.max(0, Math.round(audio.currentTime * 1000)) : 0;
+  const durSecs = Number.isFinite(audio.duration) && audio.duration > 0
+    ? audio.duration
+    : (Number(track?.duration_secs) || 0);
+  const durMs = Math.max(0, Math.round(durSecs * 1000));
+  try {
+    if (forceMetadata && track && typeof bridge.updateTrack === "function") {
+      bridge.updateTrack(
+        String(track.title || "GlassWave"),
+        String(track.artist || ""),
+        String(track.thumbnail_url || ""),
+        Boolean(playing),
+        durMs,
+        posMs
+      );
+    } else if (typeof bridge.updateState === "function") {
+      bridge.updateState(Boolean(playing), posMs, durMs);
+    }
+  } catch {}
+}
+
+window.__glasswaveNativeMediaAction = (action) => {
+  if (!action) return;
+  if (action === "play") {
+    if (audio.paused) document.getElementById("playPauseBtn")?.click();
+  } else if (action === "pause") {
+    if (!audio.paused) document.getElementById("playPauseBtn")?.click();
+  } else if (action === "toggle") {
+    document.getElementById("playPauseBtn")?.click();
+  } else if (action === "next") {
+    document.getElementById("nextBtn")?.click();
+  } else if (action === "prev") {
+    document.getElementById("prevBtn")?.click();
+  } else if (typeof action === "string" && action.startsWith("seek:")) {
+    const secs = Number(action.slice(5));
+    if (Number.isFinite(secs) && Number.isFinite(audio.duration) && audio.duration > 0) {
+      commitSeek(secs);
+    }
+  }
+};
+
 function updateMediaSessionMetadata(track) {
-  if (!("mediaSession" in navigator) || !track) return;
+  if (!track) return;
+  syncAndroidNativeMedia(true);
+  if (!("mediaSession" in navigator)) return;
   try {
     const artwork = track.thumbnail_url
       ? [{ src: track.thumbnail_url, sizes: "512x512", type: "image/jpeg" }]
@@ -1209,6 +1265,7 @@ function updatePlayButtons(isPlaying) {
   document.getElementById("pauseIcon").classList.toggle("hidden", !playing);
   document.getElementById("focusPlayIcon")?.classList.toggle("hidden", playing);
   document.getElementById("focusPauseIcon")?.classList.toggle("hidden", !playing);
+  syncAndroidNativeMedia(false);
   if ("mediaSession" in navigator) {
     try {
       navigator.mediaSession.playbackState = playing ? "playing" : "paused";
@@ -2469,6 +2526,7 @@ audio.addEventListener("playing", () => {
   startVisualizerLoop();
   startLyricLoop();
   updateFocusVideoPlayback();
+  syncAndroidNativeMedia(true);
 });
 
 audio.addEventListener("waiting", () => {
@@ -2490,11 +2548,14 @@ audio.addEventListener("error", () => {
 
 audio.addEventListener("pause", () => {
   isAudioBuffering = false;
-  if (pendingSeekTime === null && !isRecoveringAudio) {
+  if (pendingSeekTime === null && !isRecoveringAudio && !isSwitchingTrack) {
     document.body.classList.remove("is-playing");
   }
   resetSmoothClock();
   focusBgVideo?.pause();
+  if (!isSwitchingTrack && !isRecoveringAudio) {
+    syncAndroidNativeMedia(false);
+  }
 });
 
 audio.onended = () => {

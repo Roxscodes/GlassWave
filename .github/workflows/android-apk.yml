@@ -12,253 +12,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Java 21
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "17"
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
           packages: ""
 
-      - name: Install Android SDK platform, build-tools & NDK
+      - name: Install Android SDK Platform 35 & Build Tools
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-37.0" "build-tools;37.0.0" "ndk;27.2.12479018"
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
           echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
-          echo "NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
-      - name: Install Rust stable + Android ARM64 target
-        uses: dtolnay/rust-toolchain@stable
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
         with:
-          targets: aarch64-linux-android
+          gradle-version: "8.11.1"
 
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "src-tauri -> target"
-
-      - name: Install Tauri CLI v2
-        run: cargo install tauri-cli --version "^2" --locked
-
-      - name: Initialize Tauri Android project
-        run: cargo tauri android init --ci
-
-      - name: Configure cleartext localhost proxy & verify Android SDK level
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os, re, subprocess
-          from pathlib import Path
-
-          gradle_file = Path("src-tauri/gen/android/app/build.gradle.kts")
-          gradle_txt = gradle_file.read_text(encoding="utf-8")
-
-          # Enable cleartext localhost traffic cleanly via Tauri's existing manifestPlaceholder
-          new_gradle = re.sub(
-              r'manifestPlaceholders\["usesCleartextTraffic"\]\s*=\s*"false"',
-              'manifestPlaceholders["usesCleartextTraffic"] = "true"',
-              gradle_txt,
-          )
-          if new_gradle != gradle_txt:
-              gradle_file.write_text(new_gradle, encoding="utf-8")
-              print("Updated manifestPlaceholders[usesCleartextTraffic] = true in build.gradle.kts")
-          else:
-              manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
-              mtxt = manifest.read_text(encoding="utf-8")
-              if "usesCleartextTraffic" not in mtxt:
-                  mtxt = mtxt.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
-                  manifest.write_text(mtxt, encoding="utf-8")
-                  print("Added android:usesCleartextTraffic=true to AndroidManifest.xml")
-              else:
-                  print("AndroidManifest.xml already references usesCleartextTraffic")
-
-          # Ensure whichever compileSdk Tauri generated is installed (API 37+ uses ".0" suffix)
-          sdk_root = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "/usr/local/lib/android/sdk")
-          m = re.search(r'compileSdk\s*=\s*(\d+)', new_gradle)
-          if m:
-              sdk_ver = int(m.group(1))
-              print(f"Detected compileSdk = {sdk_ver}")
-              has_plain = (sdk_root / "platforms" / f"android-{sdk_ver}").is_dir()
-              has_minor = (sdk_root / "platforms" / f"android-{sdk_ver}.0").is_dir()
-              if not has_plain and not has_minor:
-                  pkg = f"platforms;android-{sdk_ver}.0" if sdk_ver >= 37 else f"platforms;android-{sdk_ver}"
-                  subprocess.run(
-                      ["sdkmanager", pkg, f"build-tools;{sdk_ver}.0.0"],
-                      check=True,
-                  )
-          PY
-
-      - name: Enable Android background audio playback & move-to-back on Back press
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import textwrap
-          from pathlib import Path
-
-          # 1. Patch AndroidManifest.xml with foreground media service permissions + service entry
-          manifest_path = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
-          mtxt = manifest_path.read_text(encoding="utf-8")
-
-          perms = [
-              "android.permission.FOREGROUND_SERVICE",
-              "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
-              "android.permission.WAKE_LOCK",
-              "android.permission.POST_NOTIFICATIONS",
-          ]
-          for perm in perms:
-              tag = f'    <uses-permission android:name="{perm}" />'
-              if perm not in mtxt:
-                  mtxt = mtxt.replace("<application", f"{tag}\n    <application", 1)
-
-          service_tag = (
-              '        <service\n'
-              '            android:name=".MediaPlaybackService"\n'
-              '            android:exported="false"\n'
-              '            android:foregroundServiceType="mediaPlayback" />\n'
-          )
-          if "MediaPlaybackService" not in mtxt:
-              mtxt = mtxt.replace("</application>", f"{service_tag}    </application>", 1)
-
-          manifest_path.write_text(mtxt, encoding="utf-8")
-          print("Updated AndroidManifest.xml with mediaPlayback foreground service")
-
-          # 2. Locate generated MainActivity.kt package directory
-          java_root = Path("src-tauri/gen/android/app/src/main/java")
-          main_act = next(java_root.rglob("MainActivity.kt"))
-          pkg_dir = main_act.parent
-          pkg_name = ".".join(pkg_dir.relative_to(java_root).parts)
-          print(f"Found MainActivity.kt in package {pkg_name}")
-
-          # 3. Write MediaPlaybackService.kt (keeps audio + localhost proxy alive in background)
-          service_kt = textwrap.dedent(f"""\
-              package {pkg_name}
-
-              import android.app.Notification
-              import android.app.NotificationChannel
-              import android.app.NotificationManager
-              import android.app.PendingIntent
-              import android.app.Service
-              import android.content.Intent
-              import android.content.pm.ServiceInfo
-              import android.os.Build
-              import android.os.IBinder
-
-              class MediaPlaybackService : Service() {{
-                  companion object {{
-                      private const val CHANNEL_ID = "glasswave_bg_playback"
-                      private const val NOTIF_ID = 1042
-                  }}
-
-                  override fun onBind(intent: Intent?): IBinder? = null
-
-                  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {{
-                      createNotificationChannel()
-                      val launchIntent = Intent(this, MainActivity::class.java).apply {{
-                          addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                      }}
-                      val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
-                      val pendingIntent = PendingIntent.getActivity(this, 0, launchIntent, pendingFlags)
-
-                      val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
-                          Notification.Builder(this, CHANNEL_ID)
-                      }} else {{
-                          @Suppress("DEPRECATION")
-                          Notification.Builder(this)
-                      }}
-
-                      val notification = builder
-                          .setContentTitle("GlassWave")
-                          .setContentText("Background playback ready")
-                          .setSmallIcon(applicationInfo.icon)
-                          .setContentIntent(pendingIntent)
-                          .setOngoing(true)
-                          .build()
-
-                      try {{
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {{
-                              startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-                          }} else {{
-                              startForeground(NOTIF_ID, notification)
-                          }}
-                      }} catch (_: Exception) {{
-                          // Ignore if foreground start is temporarily restricted
-                      }}
-                      return START_STICKY
-                  }}
-
-                  private fun createNotificationChannel() {{
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
-                          val channel = NotificationChannel(
-                              CHANNEL_ID,
-                              "GlassWave Playback",
-                              NotificationManager.IMPORTANCE_LOW
-                          ).apply {{
-                              description = "Keeps GlassWave music playing in the background"
-                              setShowBadge(false)
-                          }}
-                          val manager = getSystemService(NotificationManager::class.java)
-                          manager?.createNotificationChannel(channel)
-                      }}
-                  }}
-              }}
-          """)
-          (pkg_dir / "MediaPlaybackService.kt").write_text(service_kt, encoding="utf-8")
-
-          # 4. Update MainActivity.kt: Back moves task to background + starts MediaPlaybackService
-          main_kt = textwrap.dedent(f"""\
-              package {pkg_name}
-
-              import android.content.Intent
-              import android.os.Build
-              import android.os.Bundle
-              import androidx.activity.OnBackPressedCallback
-
-              class MainActivity : TauriActivity() {{
-                  override fun onCreate(savedInstanceState: Bundle?) {{
-                      super.onCreate(savedInstanceState)
-
-                      // Pressing Back moves GlassWave to the background so music keeps playing
-                      onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {{
-                          override fun handleOnBackPressed() {{
-                              moveTaskToBack(true)
-                          }}
-                      }})
-
-                      startBackgroundAudioService()
-                  }}
-
-                  override fun onResume() {{
-                      super.onResume()
-                      startBackgroundAudioService()
-                  }}
-
-                  private fun startBackgroundAudioService() {{
-                      try {{
-                          val svcIntent = Intent(this, MediaPlaybackService::class.java)
-                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
-                              startForegroundService(svcIntent)
-                          }} else {{
-                              startService(svcIntent)
-                          }}
-                      }} catch (_: Exception) {{
-                          // Safe fallback if OS defers foreground service launch
-                      }}
-                  }}
-              }}
-          """)
-          main_act.write_text(main_kt, encoding="utf-8")
-          print("Wrote MediaPlaybackService.kt and updated MainActivity.kt")
-          PY
-
-      - name: Build Android ARM64 APK
-        run: cargo tauri android build --apk --target aarch64 -v
+      - name: Build Native Android Release APK
+        working-directory: android
+        run: gradle assembleRelease --no-daemon
 
       - name: Align and sign APK for direct phone install
         env:
@@ -269,9 +50,8 @@ jobs:
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          BUILD_TOOLS=$(ls -d "${SDK_ROOT}/build-tools/"* | sort -V | tail -n 1)
-          echo "Using build-tools: ${BUILD_TOOLS}"
-          RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | head -n 1)
+          BUILD_TOOLS="${SDK_ROOT}/build-tools/35.0.0"
+          RAW_APK=$(find android/app/build/outputs/apk/release -type f -name "*.apk" | head -n 1)
           echo "Found raw APK: ${RAW_APK}"
 
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
