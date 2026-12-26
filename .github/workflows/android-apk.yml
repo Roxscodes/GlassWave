@@ -18,18 +18,20 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK & NDK
+      - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: |
-            platforms;android-34
-            build-tools;34.0.0
-            ndk;27.2.12479018
+          packages: ""
 
-      - name: Export Android environment variables
+      - name: Install Android SDK platform, build-tools & NDK
         run: |
-          echo "ANDROID_HOME=${ANDROID_SDK_ROOT}" >> $GITHUB_ENV
-          echo "NDK_HOME=${ANDROID_SDK_ROOT}/ndk/27.2.12479018" >> $GITHUB_ENV
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Install Rust stable + Android ARM64 target
         uses: dtolnay/rust-toolchain@stable
@@ -70,7 +72,8 @@ jobs:
           ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
           set -euo pipefail
-          BUILD_TOOLS="${ANDROID_SDK_ROOT}/build-tools/34.0.0"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS="${SDK_ROOT}/build-tools/34.0.0"
           RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | head -n 1)
           echo "Found raw APK: ${RAW_APK}"
 
@@ -80,14 +83,26 @@ jobs:
             KEY_ALIAS="${ANDROID_KEY_ALIAS}"
             KEY_PASS="${ANDROID_KEY_PASS}"
           else
-            keytool -genkeypair -v               -keystore release.jks               -storepass glasswave123               -keypass glasswave123               -alias glasswave               -keyalg RSA -keysize 2048 -validity 10000               -dname "CN=GlassWave, OU=App, O=GlassWave, L=Unknown, ST=Unknown, C=US"
+            keytool -genkeypair -v \
+              -keystore release.jks \
+              -storepass glasswave123 \
+              -keypass glasswave123 \
+              -alias glasswave \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=GlassWave, OU=App, O=GlassWave, L=Unknown, ST=Unknown, C=US"
             KS_PASS="glasswave123"
             KEY_ALIAS="glasswave"
             KEY_PASS="glasswave123"
           fi
 
           "${BUILD_TOOLS}/zipalign" -f -p 4 "${RAW_APK}" GlassWave-aligned.apk
-          "${BUILD_TOOLS}/apksigner" sign             --ks release.jks             --ks-pass "pass:${KS_PASS}"             --ks-key-alias "${KEY_ALIAS}"             --key-pass "pass:${KEY_PASS}"             --out GlassWave-Android-arm64.apk             GlassWave-aligned.apk
+          "${BUILD_TOOLS}/apksigner" sign \
+            --ks release.jks \
+            --ks-pass "pass:${KS_PASS}" \
+            --ks-key-alias "${KEY_ALIAS}" \
+            --key-pass "pass:${KEY_PASS}" \
+            --out GlassWave-Android-arm64.apk \
+            GlassWave-aligned.apk
           "${BUILD_TOOLS}/apksigner" verify GlassWave-Android-arm64.apk
           ls -lh GlassWave-Android-arm64.apk
 
