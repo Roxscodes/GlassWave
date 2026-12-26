@@ -98,6 +98,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import textwrap
           from pathlib import Path
 
           # 1. Patch AndroidManifest.xml with foreground media service permissions + service entry
@@ -135,121 +136,123 @@ jobs:
           print(f"Found MainActivity.kt in package {pkg_name}")
 
           # 3. Write MediaPlaybackService.kt (keeps audio + localhost proxy alive in background)
-          service_kt = f"""package {pkg_name}
+          service_kt = textwrap.dedent(f"""\
+              package {pkg_name}
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.app.Service
-import android.content.Intent
-import android.content.pm.ServiceInfo
-import android.os.Build
-import android.os.IBinder
+              import android.app.Notification
+              import android.app.NotificationChannel
+              import android.app.NotificationManager
+              import android.app.PendingIntent
+              import android.app.Service
+              import android.content.Intent
+              import android.content.pm.ServiceInfo
+              import android.os.Build
+              import android.os.IBinder
 
-class MediaPlaybackService : Service() {{
-    companion object {{
-        private const val CHANNEL_ID = "glasswave_bg_playback"
-        private const val NOTIF_ID = 1042
-    }}
+              class MediaPlaybackService : Service() {{
+                  companion object {{
+                      private const val CHANNEL_ID = "glasswave_bg_playback"
+                      private const val NOTIF_ID = 1042
+                  }}
 
-    override fun onBind(intent: Intent?): IBinder? = null
+                  override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {{
-        createNotificationChannel()
-        val launchIntent = Intent(this, MainActivity::class.java).apply {{
-            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        }}
-        val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
-        val pendingIntent = PendingIntent.getActivity(this, 0, launchIntent, pendingFlags)
+                  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {{
+                      createNotificationChannel()
+                      val launchIntent = Intent(this, MainActivity::class.java).apply {{
+                          addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                      }}
+                      val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+                      val pendingIntent = PendingIntent.getActivity(this, 0, launchIntent, pendingFlags)
 
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
-            Notification.Builder(this, CHANNEL_ID)
-        }} else {{
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }}
+                      val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                          Notification.Builder(this, CHANNEL_ID)
+                      }} else {{
+                          @Suppress("DEPRECATION")
+                          Notification.Builder(this)
+                      }}
 
-        val notification = builder
-            .setContentTitle("GlassWave")
-            .setContentText("Background playback ready")
-            .setSmallIcon(applicationInfo.icon)
-            .setContentIntent(pendingIntent)
-            .setOngoing(true)
-            .build()
+                      val notification = builder
+                          .setContentTitle("GlassWave")
+                          .setContentText("Background playback ready")
+                          .setSmallIcon(applicationInfo.icon)
+                          .setContentIntent(pendingIntent)
+                          .setOngoing(true)
+                          .build()
 
-        try {{
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {{
-                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-            }} else {{
-                startForeground(NOTIF_ID, notification)
-            }}
-        }} catch (_: Exception) {{
-            // Ignore if foreground start is temporarily restricted
-        }}
-        return START_STICKY
-    }}
+                      try {{
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {{
+                              startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                          }} else {{
+                              startForeground(NOTIF_ID, notification)
+                          }}
+                      }} catch (_: Exception) {{
+                          // Ignore if foreground start is temporarily restricted
+                      }}
+                      return START_STICKY
+                  }}
 
-    private fun createNotificationChannel() {{
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "GlassWave Playback",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {{
-                description = "Keeps GlassWave music playing in the background"
-                setShowBadge(false)
-            }}
-            val manager = getSystemService(NotificationManager::class.java)
-            manager?.createNotificationChannel(channel)
-        }}
-    }}
-}}
-"""
+                  private fun createNotificationChannel() {{
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                          val channel = NotificationChannel(
+                              CHANNEL_ID,
+                              "GlassWave Playback",
+                              NotificationManager.IMPORTANCE_LOW
+                          ).apply {{
+                              description = "Keeps GlassWave music playing in the background"
+                              setShowBadge(false)
+                          }}
+                          val manager = getSystemService(NotificationManager::class.java)
+                          manager?.createNotificationChannel(channel)
+                      }}
+                  }}
+              }}
+          """)
           (pkg_dir / "MediaPlaybackService.kt").write_text(service_kt, encoding="utf-8")
 
           # 4. Update MainActivity.kt: Back moves task to background + starts MediaPlaybackService
-          main_kt = f"""package {pkg_name}
+          main_kt = textwrap.dedent(f"""\
+              package {pkg_name}
 
-import android.content.Intent
-import android.os.Build
-import android.os.Bundle
-import androidx.activity.OnBackPressedCallback
+              import android.content.Intent
+              import android.os.Build
+              import android.os.Bundle
+              import androidx.activity.OnBackPressedCallback
 
-class MainActivity : TauriActivity() {{
-    override fun onCreate(savedInstanceState: Bundle?) {{
-        super.onCreate(savedInstanceState)
+              class MainActivity : TauriActivity() {{
+                  override fun onCreate(savedInstanceState: Bundle?) {{
+                      super.onCreate(savedInstanceState)
 
-        // Pressing Back moves GlassWave to the background so music keeps playing
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {{
-            override fun handleOnBackPressed() {{
-                moveTaskToBack(true)
-            }}
-        }})
+                      // Pressing Back moves GlassWave to the background so music keeps playing
+                      onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {{
+                          override fun handleOnBackPressed() {{
+                              moveTaskToBack(true)
+                          }}
+                      }})
 
-        startBackgroundAudioService()
-    }}
+                      startBackgroundAudioService()
+                  }}
 
-    override fun onResume() {{
-        super.onResume()
-        startBackgroundAudioService()
-    }}
+                  override fun onResume() {{
+                      super.onResume()
+                      startBackgroundAudioService()
+                  }}
 
-    private fun startBackgroundAudioService() {{
-        try {{
-            val svcIntent = Intent(this, MediaPlaybackService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
-                startForegroundService(svcIntent)
-            }} else {{
-                startService(svcIntent)
-            }}
-        }} catch (_: Exception) {{
-            // Safe fallback if OS defers foreground service launch
-        }}
-    }}
-}}
-"""
+                  private fun startBackgroundAudioService() {{
+                      try {{
+                          val svcIntent = Intent(this, MediaPlaybackService::class.java)
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                              startForegroundService(svcIntent)
+                          }} else {{
+                              startService(svcIntent)
+                          }}
+                      }} catch (_: Exception) {{
+                          // Safe fallback if OS defers foreground service launch
+                      }}
+                  }}
+              }}
+          """)
           main_act.write_text(main_kt, encoding="utf-8")
           print("Wrote MediaPlaybackService.kt and updated MainActivity.kt")
           PY
