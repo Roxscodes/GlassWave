@@ -28,7 +28,7 @@ jobs:
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
+          sdkmanager "platforms;android-37.0" "build-tools;37.0.0" "ndk;27.2.12479018"
           echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
@@ -53,7 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import re, subprocess
+          import os, re, subprocess
           from pathlib import Path
 
           gradle_file = Path("src-tauri/gen/android/app/build.gradle.kts")
@@ -78,14 +78,18 @@ jobs:
               else:
                   print("AndroidManifest.xml already references usesCleartextTraffic")
 
-          # Ensure whichever compileSdk Tauri generated is installed in SDK
+          # Ensure whichever compileSdk Tauri generated is installed (API 37+ uses ".0" suffix)
+          sdk_root = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "/usr/local/lib/android/sdk")
           m = re.search(r'compileSdk\s*=\s*(\d+)', new_gradle)
           if m:
-              sdk_ver = m.group(1)
+              sdk_ver = int(m.group(1))
               print(f"Detected compileSdk = {sdk_ver}")
-              if sdk_ver != "36":
+              has_plain = (sdk_root / "platforms" / f"android-{sdk_ver}").is_dir()
+              has_minor = (sdk_root / "platforms" / f"android-{sdk_ver}.0").is_dir()
+              if not has_plain and not has_minor:
+                  pkg = f"platforms;android-{sdk_ver}.0" if sdk_ver >= 37 else f"platforms;android-{sdk_ver}"
                   subprocess.run(
-                      ["sdkmanager", f"platforms;android-{sdk_ver}", f"build-tools;{sdk_ver}.0.0"],
+                      ["sdkmanager", pkg, f"build-tools;{sdk_ver}.0.0"],
                       check=True,
                   )
           PY
