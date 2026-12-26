@@ -248,6 +248,8 @@ fn parse_video_renderer(vr: &serde_json::Value) -> Option<Track> {
         duration_secs,
         thumbnail_url: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
         local_path: None,
+        video_id: Some(id.to_string()),
+        audius_id: None,
     })
 }
 
@@ -262,7 +264,54 @@ fn parse_hms_duration(s: &str) -> Option<u64> {
 
 
 /// Instantly resolves a direct playable CDN audio URL without downloading the whole song.
+/// Supports YouTube (full URL or `youtube:<id>`), Audius (`audius://<id>` / `audius:<id>` / API URL),
+/// SoundCloud, and Bandcamp.
 pub fn resolve_stream_url(source_url: &str, bin_dir: &Path) -> Result<ResolvedAudio, String> {
+    let trimmed = source_url.trim();
+
+    if let Some(audius_id) = trimmed
+        .strip_prefix("audius://")
+        .or_else(|| trimmed.strip_prefix("audius:"))
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        let mut headers = HashMap::new();
+        headers.insert("User-Agent".to_string(), "GlassWave/0.1".to_string());
+        return Ok(ResolvedAudio {
+            stream_url: format!(
+                "https://api.audius.co/v1/tracks/{}/stream?app_name=GlassWave",
+                urlencoding::encode(audius_id)
+            ),
+            content_type: Some("audio/mpeg".to_string()),
+            http_headers: headers,
+            video: None,
+        });
+    }
+
+    if trimmed.contains("audius.co/v1/tracks/") && trimmed.contains("/stream") {
+        let mut headers = HashMap::new();
+        headers.insert("User-Agent".to_string(), "GlassWave/0.1".to_string());
+        return Ok(ResolvedAudio {
+            stream_url: trimmed.to_string(),
+            content_type: Some("audio/mpeg".to_string()),
+            http_headers: headers,
+            video: None,
+        });
+    }
+
+    let normalized_url: String = if let Some(vid) = trimmed
+        .strip_prefix("youtube://")
+        .or_else(|| trimmed.strip_prefix("youtube:"))
+        .or_else(|| trimmed.strip_prefix("yt://"))
+        .or_else(|| trimmed.strip_prefix("yt:"))
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        format!("https://www.youtube.com/watch?v={vid}")
+    } else {
+        trimmed.to_string()
+    };
+
     let ytdlp_path = ensure_ytdlp(bin_dir)?;
     let stdout = run_ytdlp(
         &ytdlp_path,
@@ -272,7 +321,7 @@ pub fn resolve_stream_url(source_url: &str, bin_dir: &Path) -> Result<ResolvedAu
             "--no-playlist",
             "--no-warnings",
             "-j",
-            source_url,
+            &normalized_url,
         ],
     )?;
 
@@ -514,6 +563,8 @@ fn collect_audio_files(dir: &Path, out: &mut Vec<Track>) {
             duration_secs: None,
             thumbnail_url: None,
             local_path: Some(full_str),
+            video_id: None,
+            audius_id: None,
         });
     }
 }
@@ -600,6 +651,12 @@ fn parse_ytdlp_lines(stdout: &str, platform: &str) -> Vec<Track> {
                 }
             });
 
+        let video_id = if platform == "youtube" {
+            entry.id.clone()
+        } else {
+            None
+        };
+
         tracks.push(Track {
             source_id,
             platform: platform.to_string(),
@@ -608,6 +665,8 @@ fn parse_ytdlp_lines(stdout: &str, platform: &str) -> Vec<Track> {
             duration_secs: entry.duration.map(|d| d.round().max(0.0) as u64),
             thumbnail_url,
             local_path: None,
+            video_id,
+            audius_id: None,
         });
     }
     tracks
@@ -666,6 +725,8 @@ fn search_bandcamp(query: &str, limit: usize) -> Result<Vec<Track>, String> {
             duration_secs: None,
             thumbnail_url,
             local_path: None,
+            video_id: None,
+            audius_id: None,
         });
     }
     Ok(tracks)

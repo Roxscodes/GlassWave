@@ -9,6 +9,10 @@ pub struct Track {
     pub duration_secs: Option<u64>,
     pub thumbnail_url: Option<String>,
     pub local_path: Option<String>,
+    #[serde(default)]
+    pub video_id: Option<String>,
+    #[serde(default)]
+    pub audius_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,4 +34,16 @@ pub struct PlayReadyResponse {
     pub stream_url: String,
     pub video_url: Option<String>,
     pub local_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoogleAuthTokens {
+    pub id_token: Option<String>,
+    pub access_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoogleAuthStart {
+    pub session_id: String,
+    pub auth_url: String,
 }

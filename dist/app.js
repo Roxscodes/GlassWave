@@ -17,6 +17,9 @@ const state = {
   lyrics: [],
   activeLyricIdx: -1,
   focusMode: false,
+  cloudUser: null,
+  cloudMode: false,
+  localAvailability: new Map(),
 };
 
 const audio = document.getElementById("audio");
@@ -41,6 +44,204 @@ let wavePalette = "prism"; // double-click wave to toggle "prism" (cyan/violet) 
 let playRequestId = 0;
 let currentVideoUrl = null;
 let loadedVideoUrl = null;
+let currentBaseStreamUrl = null;
+let isAudioBuffering = false;
+let isRecoveringAudio = false;
+let audioRecoveryAttempts = 0;
+let lastAudioProgressTime = -1;
+let lastAudioProgressAt = 0;
+let audioWatchdogTimer = null;
+
+function isAudioActivelyPlaying() {
+  return (
+    Boolean(audio.src) &&
+    !audio.paused &&
+    !audio.ended &&
+    audio.readyState >= 3 &&
+    !isAudioBuffering &&
+    !isRecoveringAudio &&
+    pendingSeekTime === null &&
+    !scrubState.canvas
+  );
+}
+
+function resetAudioHealth(resetAttempts = true) {
+  isAudioBuffering = false;
+  lastAudioProgressTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+  lastAudioProgressAt = performance.now();
+  if (resetAttempts) {
+    audioRecoveryAttempts = 0;
+  }
+}
+
+function appendCacheBuster(url) {
+  const base = String(url || "").replace(/[?&]r=\d+/g, "");
+  const sep = base.includes("?") ? "&" : "?";
+  return `${base}${sep}r=${Date.now()}`;
+}
+
+function waitForAudioSeekable(reqId, timeoutMs = 9000) {
+  return new Promise((resolve, reject) => {
+    if (reqId !== playRequestId) {
+      reject(new Error("superseded"));
+      return;
+    }
+    if (audio.readyState >= 1) {
+      resolve();
+      return;
+    }
+    let done = false;
+    const cleanup = () => {
+      audio.removeEventListener("loadedmetadata", onReady);
+      audio.removeEventListener("canplay", onReady);
+      audio.removeEventListener("error", onErr);
+      clearTimeout(timer);
+    };
+    const onReady = () => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolve();
+    };
+    const onErr = () => {
+      if (done) return;
+      done = true;
+      cleanup();
+      reject(new Error("audio load error"));
+    };
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      cleanup();
+      reject(new Error("audio reload timeout"));
+    }, timeoutMs);
+    audio.addEventListener("loadedmetadata", onReady);
+    audio.addEventListener("canplay", onReady);
+    audio.addEventListener("error", onErr);
+  });
+}
+
+async function recoverStalledAudio(reason) {
+  if (isRecoveringAudio) return;
+  const track = state.queue[state.currentIndex];
+  if (!track || !audio.src || audio.ended) return;
+
+  const myReq = playRequestId;
+  if (audioRecoveryAttempts >= 3) {
+    focusBgVideo?.pause();
+    updatePlayButtons(false);
+    showToast("Stream interrupted — click Play to resume.", 4000);
+    return;
+  }
+
+  audioRecoveryAttempts++;
+  isRecoveringAudio = true;
+  isAudioBuffering = true;
+  focusBgVideo?.pause();
+
+  const savedPos = Number.isFinite(audio.currentTime) && audio.currentTime > 0 ? audio.currentTime : 0;
+  const isLocal = isLocalTrack(track);
+  const forceFreshUrl = !isLocal && audioRecoveryAttempts >= 2;
+
+  console.warn(`[GlassWave] Audio stall recovery #${audioRecoveryAttempts} (${reason}) at ${savedPos.toFixed(2)}s`);
+
+  try {
+    let nextStreamUrl = currentBaseStreamUrl || audio.src;
+    if (forceFreshUrl && invoke) {
+      const refreshed = await callBackend("refresh_track_stream", { track });
+      if (myReq !== playRequestId) return;
+      nextStreamUrl = refreshed.stream_url;
+      currentBaseStreamUrl = refreshed.stream_url;
+      if (refreshed.video_url) {
+        currentVideoUrl = refreshed.video_url;
+      }
+    } else {
+      nextStreamUrl = appendCacheBuster(nextStreamUrl);
+    }
+
+    if (myReq !== playRequestId) return;
+
+    initAudioVisualizer();
+    if (audioCtx && audioCtx.state === "suspended") {
+      await audioCtx.resume().catch(() => {});
+    }
+
+    audio.pause();
+    audio.src = nextStreamUrl;
+    audio.load();
+    await waitForAudioSeekable(myReq, 10000);
+    if (myReq !== playRequestId) return;
+
+    if (savedPos > 0.25 && Number.isFinite(audio.duration) && audio.duration > 0) {
+      audio.currentTime = Math.min(savedPos, Math.max(0, audio.duration - 0.2));
+    }
+
+    await audio.play();
+    if (myReq !== playRequestId) return;
+
+    resetSmoothClock();
+    resetAudioHealth(false);
+    updatePlayButtons(true);
+    startVisualizerLoop();
+    startLyricLoop();
+    updateFocusVideoPlayback();
+  } catch (err) {
+    if (myReq !== playRequestId) return;
+    console.warn("[GlassWave] Audio recovery attempt failed:", err);
+    if (audioRecoveryAttempts < 3) {
+      isRecoveringAudio = false;
+      setTimeout(() => {
+        if (myReq === playRequestId && !audio.ended) {
+          recoverStalledAudio("retry");
+        }
+      }, 650);
+      return;
+    }
+    focusBgVideo?.pause();
+    updatePlayButtons(false);
+    showToast("Stream stalled — click Play to resume.", 4000);
+  } finally {
+    isRecoveringAudio = false;
+  }
+}
+
+function startAudioWatchdog() {
+  if (audioWatchdogTimer) return;
+  audioWatchdogTimer = setInterval(() => {
+    if (!audio.src || audio.paused || audio.ended) return;
+    if (pendingSeekTime !== null || scrubState.canvas || isRecoveringAudio) {
+      lastAudioProgressAt = performance.now();
+      return;
+    }
+
+    // Wake AudioContext if Windows / Bluetooth audio suspended it
+    if (audioCtx && audioCtx.state === "suspended") {
+      audioCtx.resume().catch(() => {});
+    }
+
+    const now = performance.now();
+    const ct = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+
+    if (Math.abs(ct - lastAudioProgressTime) > 0.05) {
+      lastAudioProgressTime = ct;
+      lastAudioProgressAt = now;
+      if (audioRecoveryAttempts > 0 && audio.readyState >= 3) {
+        audioRecoveryAttempts = 0;
+      }
+      return;
+    }
+
+    // Audio is not advancing — pause background video immediately if stalled > 1.2s
+    if (now - lastAudioProgressAt > 1200 && focusBgVideo && !focusBgVideo.paused) {
+      focusBgVideo.pause();
+    }
+
+    // Auto-recover if audio stays frozen for > 3.5s
+    if (now - lastAudioProgressAt > 3500) {
+      recoverStalledAudio("watchdog-freeze");
+    }
+  }, 850);
+}
 
 function clearFocusVideo() {
   currentVideoUrl = null;
@@ -63,7 +264,7 @@ function syncFocusVideoTime(targetSec, force = false) {
     ? Math.max(0, focusBgVideo.duration - 0.1)
     : targetSec;
   const clamped = Math.min(targetSec, maxDur);
-  if (force || Math.abs((focusBgVideo.currentTime || 0) - clamped) > 0.65) {
+  if (force || Math.abs((focusBgVideo.currentTime || 0) - clamped) > 0.45) {
     try {
       focusBgVideo.currentTime = clamped;
     } catch {}
@@ -88,7 +289,7 @@ function updateFocusVideoPlayback() {
   }
 
   syncFocusVideoTime(getDisplayTime(), false);
-  if (!audio.paused && pendingSeekTime === null) {
+  if (isAudioActivelyPlaying()) {
     if (focusBgVideo.paused) {
       focusBgVideo.play().catch(() => {});
     }
@@ -105,15 +306,19 @@ if (focusBgVideo) {
   focusBgVideo.addEventListener("loadeddata", () => {
     if (!state.focusMode || !loadedVideoUrl) return;
     syncFocusVideoTime(getDisplayTime(), true);
-    if (!audio.paused && pendingSeekTime === null) {
+    if (isAudioActivelyPlaying()) {
       focusBgVideo.play().catch(() => {});
+    } else {
+      focusBgVideo.pause();
     }
     focusVideoBackdrop?.classList.add("ready");
   });
   focusBgVideo.addEventListener("playing", () => {
-    if (state.focusMode && loadedVideoUrl) {
-      focusVideoBackdrop?.classList.add("ready");
+    if (!state.focusMode || !loadedVideoUrl || !isAudioActivelyPlaying()) {
+      focusBgVideo.pause();
+      return;
     }
+    focusVideoBackdrop?.classList.add("ready");
   });
   focusBgVideo.addEventListener("error", () => {
     focusVideoBackdrop?.classList.remove("ready");
@@ -380,6 +585,11 @@ function initAudioVisualizer() {
   } catch {
     audioCtx = new Ctx();
   }
+  audioCtx.onstatechange = () => {
+    if (audioCtx && audioCtx.state === "suspended" && !audio.paused && !audio.ended) {
+      audioCtx.resume().catch(() => {});
+    }
+  };
   const src = audioCtx.createMediaElementSource(audio);
   analyser = audioCtx.createAnalyser();
   analyser.fftSize = 256;
@@ -644,6 +854,67 @@ async function callBackend(cmd, args = {}) {
   return invoke(cmd, args);
 }
 
+function isCloudActive() {
+  return Boolean(state.cloudMode && window.GlassWaveCloud?.isSignedIn());
+}
+
+function isLocalTrack(track) {
+  return Boolean(
+    track &&
+    (track.platform === "local" || String(track.source_id || "").startsWith("local://"))
+  );
+}
+
+function isTrackUnavailableHere(track) {
+  if (!isLocalTrack(track)) return false;
+  return state.localAvailability.get(track.source_id) === false;
+}
+
+async function refreshLocalAvailability(tracks) {
+  if (!invoke || !Array.isArray(tracks) || !tracks.length) return;
+  const localOnes = tracks.filter(isLocalTrack);
+  if (!localOnes.length) return;
+  const paths = localOnes.map((t) => t.local_path || t.source_id);
+  try {
+    const existsList = await callBackend("check_local_files_exist", { paths });
+    localOnes.forEach((t, idx) => {
+      state.localAvailability.set(t.source_id, Boolean(existsList[idx]));
+    });
+  } catch {
+    // Ignore availability check failure
+  }
+}
+
+function renderAccountUI() {
+  const signedOutEl = document.getElementById("signedOutView");
+  const signedInEl = document.getElementById("signedInView");
+  if (!signedOutEl || !signedInEl) return;
+
+  if (state.cloudUser) {
+    signedOutEl.classList.add("hidden");
+    signedInEl.classList.remove("hidden");
+    const nameEl = document.getElementById("accountName");
+    const subEl = document.getElementById("accountSub");
+    const avatarEl = document.getElementById("accountAvatar");
+    const fallbackEl = document.getElementById("accountAvatarFallback");
+    const displayName = state.cloudUser.displayName || "GlassWave User";
+    if (nameEl) nameEl.textContent = displayName;
+    if (subEl) subEl.textContent = "Cloud Sync Live";
+    if (state.cloudUser.photoURL && avatarEl && fallbackEl) {
+      avatarEl.src = state.cloudUser.photoURL;
+      avatarEl.classList.remove("hidden");
+      fallbackEl.classList.add("hidden");
+    } else if (avatarEl && fallbackEl) {
+      avatarEl.classList.add("hidden");
+      fallbackEl.classList.remove("hidden");
+      fallbackEl.textContent = displayName.charAt(0).toUpperCase() || "G";
+    }
+  } else {
+    signedInEl.classList.add("hidden");
+    signedOutEl.classList.remove("hidden");
+  }
+}
+
 const prefetchedIds = new Set();
 let hoverPrefetchTimer = null;
 
@@ -672,6 +943,10 @@ function prefetchQueueNeighbors() {
 }
 
 async function playTrack(track, listContext = null) {
+  if (isTrackUnavailableHere(track)) {
+    showToast("This local file is stored on another device and isn't on this PC.", 3600);
+    return;
+  }
   if (Array.isArray(listContext) && listContext.length) {
     state.queue = [...listContext];
     state.currentIndex = state.queue.findIndex(t => t.source_id === track.source_id);
@@ -710,6 +985,9 @@ async function startCurrentTrack() {
       return;
     }
     initAudioVisualizer();
+    isRecoveringAudio = false;
+    resetAudioHealth(true);
+    currentBaseStreamUrl = ready.stream_url;
     currentVideoUrl = ready.video_url || null;
     audio.src = ready.stream_url;
     await audio.play();
@@ -717,12 +995,20 @@ async function startCurrentTrack() {
     if (myReq !== playRequestId) return;
     toastEl.classList.add("hidden");
     resetSmoothClock();
+    resetAudioHealth(true);
+    startAudioWatchdog();
     updatePlayButtons(true);
     startVisualizerLoop();
     startLyricLoop();
     updateFocusVideoPlayback();
     prefetchQueueNeighbors();
-    refreshHomeData();
+    if (isCloudActive()) {
+      window.GlassWaveCloud.recordRecentTrack(track).catch((e) => {
+        console.warn("Cloud recent sync skipped:", e);
+      });
+    } else {
+      refreshHomeData();
+    }
     if (state.drawerOpen && state.drawerTab === "queue") renderDrawer();
     renderMainView();
   } catch (err) {
@@ -733,7 +1019,16 @@ async function startCurrentTrack() {
   }
 }
 
+function triggerCoverPop(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.classList.remove("cover-pop");
+  void el.offsetWidth;
+  el.classList.add("cover-pop");
+}
+
 function updateNowPlayingUI(track) {
+  document.body.classList.add("has-track");
   document.getElementById("npTitle").textContent = track.title;
   document.getElementById("npArtist").textContent = track.artist;
 
@@ -743,36 +1038,56 @@ function updateNowPlayingUI(track) {
 
   const cover = document.getElementById("npCover");
   const fallback = document.getElementById("npCoverFallback");
+  const npLabel = document.getElementById("npVinylLabelImg");
   if (track.thumbnail_url) {
     cover.src = track.thumbnail_url;
     cover.classList.remove("hidden");
     fallback.classList.add("hidden");
+    if (npLabel) {
+      npLabel.src = track.thumbnail_url;
+      npLabel.classList.remove("hidden");
+    }
     ambientBg.style.backgroundImage = `url("${track.thumbnail_url}")`;
   } else {
     cover.classList.add("hidden");
     fallback.classList.remove("hidden");
+    npLabel?.classList.add("hidden");
     ambientBg.style.backgroundImage = "";
   }
+
+  document.getElementById("npAddPlaylistBtn")?.classList.remove("hidden");
+  document.getElementById("focusAddPlaylistBtn")?.classList.remove("hidden");
 
   document.getElementById("focusTitle").textContent = track.title;
   document.getElementById("focusArtist").textContent = track.artist;
   const fCover = document.getElementById("focusCover");
   const fFallback = document.getElementById("focusCoverFallback");
+  const fLabel = document.getElementById("focusVinylLabelImg");
   if (track.thumbnail_url) {
     fCover.src = track.thumbnail_url;
     fCover.classList.remove("hidden");
     fFallback.classList.add("hidden");
+    if (fLabel) {
+      fLabel.src = track.thumbnail_url;
+      fLabel.classList.remove("hidden");
+    }
   } else {
     fCover.classList.add("hidden");
     fFallback.classList.remove("hidden");
+    fLabel?.classList.add("hidden");
   }
+
+  triggerCoverPop("npVinylStage");
+  triggerCoverPop("focusVinylStage");
 }
 
 function updatePlayButtons(isPlaying) {
-  document.getElementById("playIcon").classList.toggle("hidden", isPlaying);
-  document.getElementById("pauseIcon").classList.toggle("hidden", !isPlaying);
-  document.getElementById("focusPlayIcon")?.classList.toggle("hidden", isPlaying);
-  document.getElementById("focusPauseIcon")?.classList.toggle("hidden", !isPlaying);
+  const playing = Boolean(isPlaying);
+  document.body.classList.toggle("is-playing", playing);
+  document.getElementById("playIcon").classList.toggle("hidden", playing);
+  document.getElementById("pauseIcon").classList.toggle("hidden", !playing);
+  document.getElementById("focusPlayIcon")?.classList.toggle("hidden", playing);
+  document.getElementById("focusPauseIcon")?.classList.toggle("hidden", !playing);
 }
 
 async function loadLyrics(track) {
@@ -837,6 +1152,10 @@ function renderFocusLyrics() {
 }
 
 async function loadPlaylists() {
+  if (isCloudActive()) {
+    renderPlaylistsSidebar();
+    return;
+  }
   try {
     state.playlists = await callBackend("list_playlists");
   } catch {
@@ -846,8 +1165,12 @@ async function loadPlaylists() {
 }
 
 async function refreshHomeData() {
+  if (isCloudActive()) {
+    return;
+  }
   try {
     state.recentTracks = await callBackend("list_recent_tracks");
+    await refreshLocalAvailability(state.recentTracks);
   } catch {
     state.recentTracks = [];
   }
@@ -861,7 +1184,7 @@ function renderPlaylistsSidebar() {
   }
   for (const pl of state.playlists) {
     const row = document.createElement("div");
-    row.className = "playlist-row" + (state.view === "playlist" && state.activePlaylistId === pl.id ? " active" : "");
+    row.className = "playlist-row" + (state.view === "playlist" && String(state.activePlaylistId) === String(pl.id) ? " active" : "");
     row.innerHTML = `
       <div class="playlist-thumb">${pl.cover_url ? `<img src="${esc(pl.cover_url)}" alt="" />` : "♫"}</div>
       <div class="playlist-info">
@@ -878,8 +1201,15 @@ async function openPlaylist(id) {
   state.activePlaylistId = id;
   updateNavHighlight();
   renderPlaylistsSidebar();
+  if (isCloudActive()) {
+    state.playlistTracks = [];
+    renderMainView();
+    window.GlassWaveCloud.subscribePlaylistTracks(String(id));
+    return;
+  }
   const tracks = await callBackend("get_playlist_tracks", { playlistId: id });
   state.playlistTracks = tracks;
+  await refreshLocalAvailability(tracks);
   renderMainView();
 }
 
@@ -894,6 +1224,353 @@ function renderMainView() {
   else if (state.view === "search") renderSearch();
   else if (state.view === "local") renderLocal();
   else if (state.view === "playlist") renderPlaylistView();
+}
+
+// ============================================================
+// ADD-TO-PLAYLIST PICKER MODAL & IN-PLAYLIST SONG ADDER
+// ============================================================
+let pickerTrack = null;
+const playlistAdderState = {
+  open: false,
+  playlistId: null,
+  query: "",
+  platform: null,
+  results: [],
+  loading: false,
+  reqId: 0,
+  debounce: null,
+};
+
+function setPickerStatus(msg = "") {
+  const el = document.getElementById("pickerStatus");
+  if (!el) return;
+  if (!msg) {
+    el.textContent = "";
+    el.classList.add("hidden");
+  } else {
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  }
+}
+
+async function addTrackToPlaylistById(playlistId, playlistName, track) {
+  if (!track) return { ok: false, duplicate: false, error: "No track selected" };
+  try {
+    if (isCloudActive()) {
+      const res = await window.GlassWaveCloud.addTrackToPlaylist(playlistId, track);
+      showToast(res?.duplicate ? `Already in "${playlistName}"` : `Saved to "${playlistName}"`);
+      return { ok: true, duplicate: Boolean(res?.duplicate) };
+    } else {
+      await callBackend("add_track_to_playlist", { playlistId, track });
+      await loadPlaylists();
+      if (state.view === "playlist" && String(state.activePlaylistId) === String(playlistId)) {
+        const tracks = await callBackend("get_playlist_tracks", { playlistId });
+        state.playlistTracks = tracks;
+        await refreshLocalAvailability(tracks);
+        renderPlaylistView();
+      }
+      showToast(`Saved to "${playlistName}"`);
+      return { ok: true, duplicate: false };
+    }
+  } catch (err) {
+    const errMsg = String(err?.message || err);
+    console.error("Add to playlist failed:", err);
+    showToast(errMsg, 4000);
+    return { ok: false, duplicate: false, error: errMsg };
+  }
+}
+
+function closePlaylistPicker() {
+  pickerTrack = null;
+  setPickerStatus("");
+  document.getElementById("playlistPickerModal")?.classList.add("hidden");
+  const input = document.getElementById("pickerNewPlaylistInput");
+  if (input) input.value = "";
+}
+
+function renderPlaylistPickerList() {
+  const listEl = document.getElementById("pickerPlaylistList");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+
+  if (!state.playlists.length) {
+    listEl.innerHTML = `<p style="color:var(--muted); font-size:0.84rem; margin:6px 4px;">No playlists yet — type a name above and click <strong>Create &amp; Add</strong>.</p>`;
+    return;
+  }
+
+  for (const pl of state.playlists) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "picker-playlist-row";
+    btn.innerHTML = `
+      <div class="playlist-thumb">${pl.cover_url ? `<img src="${esc(pl.cover_url)}" alt="" />` : "♫"}</div>
+      <div class="playlist-info">
+        <div class="playlist-name">${esc(pl.name)}</div>
+        <div class="playlist-sub">${pl.track_count} songs</div>
+      </div>
+      <span class="picker-playlist-action">+ Add</span>`;
+    btn.onclick = async () => {
+      if (!pickerTrack) return;
+      const trackToAdd = pickerTrack;
+      const badge = btn.querySelector(".picker-playlist-action");
+      setPickerStatus("");
+      btn.disabled = true;
+      if (badge) badge.textContent = "Adding...";
+      const res = await addTrackToPlaylistById(pl.id, pl.name, trackToAdd);
+      btn.disabled = false;
+      if (res.ok) {
+        if (badge) badge.textContent = "Added ✓";
+        closePlaylistPicker();
+      } else {
+        if (badge) badge.textContent = "+ Add";
+        if (res.error) setPickerStatus(res.error);
+      }
+    };
+    listEl.append(btn);
+  }
+}
+
+function openPlaylistPicker(track) {
+  if (!track) {
+    showToast("Play or pick a track first.", 2200);
+    return;
+  }
+  pickerTrack = track;
+  setPickerStatus("");
+  const modal = document.getElementById("playlistPickerModal");
+  const preview = document.getElementById("pickerTrackPreview");
+  if (!modal || !preview) return;
+
+  preview.innerHTML = `
+    <div class="picker-track-thumb">${track.thumbnail_url ? `<img src="${esc(track.thumbnail_url)}" alt="" />` : "♫"}</div>
+    <div class="picker-track-info">
+      <div class="picker-track-title">${esc(track.title)}</div>
+      <div class="picker-track-artist">${esc(track.artist)}</div>
+    </div>
+    <span class="badge ${esc(track.platform)}">${esc(track.platform)}</span>`;
+
+  renderPlaylistPickerList();
+  modal.classList.remove("hidden");
+
+  const input = document.getElementById("pickerNewPlaylistInput");
+  if (input && !state.playlists.length) {
+    setTimeout(() => input.focus(), 40);
+  }
+}
+
+(function bindPlaylistPickerModal() {
+  const modal = document.getElementById("playlistPickerModal");
+  const closeBtn = document.getElementById("closePickerModalBtn");
+  const createBtn = document.getElementById("pickerCreateAndAddBtn");
+  const input = document.getElementById("pickerNewPlaylistInput");
+
+  closeBtn?.addEventListener("click", closePlaylistPicker);
+  modal?.addEventListener("click", (e) => {
+    if (e.target === modal) closePlaylistPicker();
+  });
+
+  const handleCreateAndAdd = async () => {
+    if (!pickerTrack || !input) return;
+    const name = input.value.trim();
+    if (!name) {
+      input.focus();
+      return;
+    }
+    const trackToAdd = pickerTrack;
+    createBtn.disabled = true;
+    try {
+      let pl;
+      if (isCloudActive()) {
+        pl = await window.GlassWaveCloud.createPlaylist(name);
+      } else {
+        pl = await callBackend("create_playlist", { name });
+        await loadPlaylists();
+      }
+      setPickerStatus("");
+      const res = await addTrackToPlaylistById(pl.id, pl.name, trackToAdd);
+      if (res.ok) closePlaylistPicker();
+      else if (res.error) setPickerStatus(res.error);
+    } catch (err) {
+      const msg = String(err?.message || err);
+      setPickerStatus(msg);
+      showToast(msg, 3500);
+    } finally {
+      createBtn.disabled = false;
+    }
+  };
+
+  createBtn?.addEventListener("click", handleCreateAndAdd);
+  input?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") handleCreateAndAdd();
+    else if (e.key === "Escape") closePlaylistPicker();
+  });
+
+  document.getElementById("npAddPlaylistBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const current = state.queue[state.currentIndex];
+    openPlaylistPicker(current);
+  });
+
+  document.getElementById("focusAddPlaylistBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const current = state.queue[state.currentIndex];
+    openPlaylistPicker(current);
+  });
+})();
+
+function renderPlaylistAdderResults(pl) {
+  const container = document.getElementById("playlistAdderResults");
+  if (!container) return;
+  container.innerHTML = "";
+
+  if (playlistAdderState.loading) {
+    container.innerHTML = `<p style="color:var(--muted); font-size:0.84rem; margin:6px 4px;">Searching...</p>`;
+    return;
+  }
+
+  if (!playlistAdderState.query.trim()) {
+    container.innerHTML = `<p style="color:var(--muted); font-size:0.84rem; margin:6px 4px;">Type a song name, artist, or paste a link to add music straight to <strong>${esc(pl.name)}</strong>.</p>`;
+    return;
+  }
+
+  if (!playlistAdderState.results.length) {
+    container.innerHTML = `<p style="color:var(--muted); font-size:0.84rem; margin:6px 4px;">No matching tracks found.</p>`;
+    return;
+  }
+
+  const existingIds = new Set((state.playlistTracks || []).map((t) => t.source_id));
+
+  for (const track of playlistAdderState.results) {
+    const alreadyAdded = existingIds.has(track.source_id);
+    const row = document.createElement("div");
+    row.className = "adder-result-row";
+    row.innerHTML = `
+      <div class="track-thumb">${track.thumbnail_url ? `<img src="${esc(track.thumbnail_url)}" alt="" />` : "♫"}</div>
+      <div class="adder-result-meta">
+        <div class="track-title">${esc(track.title)}</div>
+        <div class="track-artist">${esc(track.artist)}</div>
+      </div>
+      <span class="badge ${esc(track.platform)}">${esc(track.platform)}</span>
+      <button type="button" class="pill-btn ${alreadyAdded ? "added" : "accent"}">${alreadyAdded ? "Added ✓" : "+ Add"}</button>`;
+
+    row.querySelector(".track-thumb").onclick = () => playTrack(track, playlistAdderState.results);
+    row.querySelector(".adder-result-meta").onclick = () => playTrack(track, playlistAdderState.results);
+
+    const addBtn = row.querySelector("button");
+    if (alreadyAdded) {
+      addBtn.disabled = true;
+    } else {
+      addBtn.onclick = async (e) => {
+        e.stopPropagation();
+        addBtn.disabled = true;
+        addBtn.textContent = "Adding...";
+        const res = await addTrackToPlaylistById(pl.id, pl.name, track);
+        if (res.ok) {
+          addBtn.className = "pill-btn added";
+          addBtn.textContent = "Added ✓";
+        } else {
+          addBtn.disabled = false;
+          addBtn.textContent = "+ Add";
+        }
+      };
+    }
+
+    container.append(row);
+  }
+}
+
+async function runPlaylistAdderSearch(pl) {
+  const q = playlistAdderState.query.trim();
+  const myId = ++playlistAdderState.reqId;
+  if (!q) {
+    playlistAdderState.loading = false;
+    playlistAdderState.results = [];
+    renderPlaylistAdderResults(pl);
+    return;
+  }
+
+  playlistAdderState.loading = true;
+  renderPlaylistAdderResults(pl);
+
+  const platform = playlistAdderState.platform || (isCloudActive() ? "youtube" : "all");
+  try {
+    const results = await callBackend("search_tracks", { query: q, platform });
+    if (myId !== playlistAdderState.reqId) return;
+    playlistAdderState.loading = false;
+    playlistAdderState.results = results;
+    renderPlaylistAdderResults(pl);
+  } catch (err) {
+    if (myId !== playlistAdderState.reqId) return;
+    playlistAdderState.loading = false;
+    playlistAdderState.results = [];
+    renderPlaylistAdderResults(pl);
+    showToast(`Search error: ${err}`, 3200);
+  }
+}
+
+function buildPlaylistAdderPanel(pl) {
+  const panel = document.createElement("div");
+  panel.id = "playlistAdderPanel";
+  panel.className = "playlist-adder-panel";
+  const currentPlat = playlistAdderState.platform || (isCloudActive() ? "youtube" : "all");
+  playlistAdderState.platform = currentPlat;
+
+  panel.innerHTML = `
+    <div class="playlist-adder-top">
+      <h3 class="playlist-adder-heading">Add songs to "${esc(pl.name)}"</h3>
+      <button id="closePlaylistAdderBtn" class="icon-btn" type="button" title="Close">✕</button>
+    </div>
+    <div class="playlist-adder-controls">
+      <input id="playlistAdderInput" class="playlist-adder-input" type="text" placeholder="Search YouTube, local files, or paste a song URL..." value="${esc(playlistAdderState.query)}" />
+      <select id="playlistAdderPlatform" class="playlist-adder-select" title="Source">
+        <option value="youtube"${currentPlat === "youtube" ? " selected" : ""}>YouTube</option>
+        <option value="all"${currentPlat === "all" ? " selected" : ""}>All</option>
+        <option value="local"${currentPlat === "local" ? " selected" : ""}>Local Files</option>
+        <option value="soundcloud"${currentPlat === "soundcloud" ? " selected" : ""}>SoundCloud</option>
+        <option value="bandcamp"${currentPlat === "bandcamp" ? " selected" : ""}>Bandcamp</option>
+      </select>
+    </div>
+    <div id="playlistAdderResults" class="playlist-adder-results"></div>`;
+
+  const input = panel.querySelector("#playlistAdderInput");
+  const select = panel.querySelector("#playlistAdderPlatform");
+  const closeBtn = panel.querySelector("#closePlaylistAdderBtn");
+
+  closeBtn.onclick = () => {
+    playlistAdderState.open = false;
+    renderPlaylistView();
+  };
+
+  input.addEventListener("input", () => {
+    playlistAdderState.query = input.value;
+    clearTimeout(playlistAdderState.debounce);
+    const q = input.value.trim();
+    if (!q) {
+      runPlaylistAdderSearch(pl);
+      return;
+    }
+    const isUrl = q.startsWith("http://") || q.startsWith("https://");
+    if (!isUrl && q.length < 2 && select.value !== "local") return;
+    playlistAdderState.debounce = setTimeout(() => runPlaylistAdderSearch(pl), select.value === "local" ? 120 : 280);
+  });
+
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      clearTimeout(playlistAdderState.debounce);
+      playlistAdderState.query = input.value;
+      runPlaylistAdderSearch(pl);
+    }
+  });
+
+  select.addEventListener("change", () => {
+    playlistAdderState.platform = select.value;
+    if (playlistAdderState.query.trim() || select.value === "local") {
+      runPlaylistAdderSearch(pl);
+    }
+  });
+
+  setTimeout(() => renderPlaylistAdderResults(pl), 0);
+  return panel;
 }
 
 function renderHome() {
@@ -916,19 +1593,27 @@ function renderHome() {
   const grid = document.createElement("div");
   grid.className = "card-grid";
   for (const track of state.recentTracks) {
+    const unavailable = isTrackUnavailableHere(track);
     const card = document.createElement("div");
-    card.className = "music-card";
+    card.className = "music-card" + (unavailable ? " unavailable" : "");
     card.innerHTML = `
       <div class="card-art-wrap">
         ${track.thumbnail_url ? `<img src="${esc(track.thumbnail_url)}" alt="" />` : "♫"}
-        <button class="card-play-fab" title="Play">
+        ${!unavailable ? `<button class="card-add-pl-btn" type="button" title="Add to playlist"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 5v14M5 12h14"/></svg></button>` : ""}
+        <button class="card-play-fab" title="${unavailable ? "Local file on another device" : "Play"}">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
         </button>
       </div>
       <div class="card-title">${esc(track.title)}</div>
-      <div class="card-sub">${esc(track.artist)}</div>`;
-    card.onmouseenter = () => scheduleHoverPrefetch(track);
-    card.onmouseleave = () => clearTimeout(hoverPrefetchTimer);
+      <div class="card-sub">${esc(unavailable ? `${track.artist} · Other device` : track.artist)}</div>`;
+    if (!unavailable) {
+      card.onmouseenter = () => scheduleHoverPrefetch(track);
+      card.onmouseleave = () => clearTimeout(hoverPrefetchTimer);
+      card.querySelector(".card-add-pl-btn")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openPlaylistPicker(track);
+      });
+    }
     card.onclick = () => playTrack(track, state.recentTracks);
     grid.append(card);
   }
@@ -974,44 +1659,146 @@ function renderLocal() {
 }
 
 function renderPlaylistView() {
-  const pl = state.playlists.find(p => p.id === state.activePlaylistId);
+  const pl = state.playlists.find(p => String(p.id) === String(state.activePlaylistId));
   if (!pl) {
+    playlistAdderState.open = false;
     state.view = "home";
     renderHome();
-  redrawStaticTimeline();
-  window.addEventListener('resize', redrawStaticTimeline);
+    redrawStaticTimeline();
     return;
   }
+
+  if (String(playlistAdderState.playlistId) !== String(pl.id)) {
+    playlistAdderState.playlistId = String(pl.id);
+    playlistAdderState.open = false;
+    playlistAdderState.query = "";
+    playlistAdderState.results = [];
+    playlistAdderState.loading = false;
+  }
+
   const tracks = state.playlistTracks || [];
+  const countLabel = tracks.length || pl.track_count || 0;
+
+  // Preserve open inline adder DOM so live Firestore updates never interrupt typing
+  const existingAdder =
+    playlistAdderState.open ? document.getElementById("playlistAdderPanel") : null;
+  if (existingAdder && existingAdder.parentElement) {
+    existingAdder.remove();
+  }
+
   contentArea.innerHTML = `
     <div class="playlist-hero">
       <div class="hero-art">${pl.cover_url ? `<img src="${esc(pl.cover_url)}" alt="" />` : "♫"}</div>
       <div>
-        <div class="hero-kicker">Playlist</div>
+        <div class="hero-kicker">${isCloudActive() ? "Synced Playlist" : "Playlist"}</div>
         <h1 class="hero-title">${esc(pl.name)}</h1>
-        <div style="color:var(--muted); font-size:0.86rem;">${tracks.length} songs</div>
+        <div style="color:var(--muted); font-size:0.86rem;">${countLabel} songs</div>
       </div>
     </div>
     <div class="hero-actions">
       <button id="playAllBtn" class="pill-btn accent">Play All</button>
+      <button id="addSongsToPlBtn" class="pill-btn">${playlistAdderState.open ? "Done Adding" : "+ Add Songs"}</button>
+      <button id="renamePlBtn" class="pill-btn">Rename</button>
+      <div id="renamePlBox" class="rename-playlist-box hidden">
+        <input id="renamePlInput" type="text" maxlength="80" value="${esc(pl.name)}" />
+        <button id="saveRenamePlBtn" class="pill-btn accent">Save</button>
+        <button id="cancelRenamePlBtn" class="pill-btn">Cancel</button>
+      </div>
       <button id="deletePlBtn" class="pill-btn">Delete Playlist</button>
     </div>`;
 
   document.getElementById("playAllBtn").onclick = () => {
-    if (tracks.length) playTrack(tracks[0], tracks);
+    const playable = tracks.filter(t => !isTrackUnavailableHere(t));
+    if (playable.length) playTrack(playable[0], playable);
+    else if (tracks.length) showToast("Tracks in this playlist are local to another device.", 3200);
   };
+
+  document.getElementById("addSongsToPlBtn").onclick = () => {
+    playlistAdderState.open = !playlistAdderState.open;
+    renderPlaylistView();
+    if (playlistAdderState.open) {
+      setTimeout(() => document.getElementById("playlistAdderInput")?.focus(), 20);
+    }
+  };
+
+  const renameBtn = document.getElementById("renamePlBtn");
+  const renameBox = document.getElementById("renamePlBox");
+  const renameInput = document.getElementById("renamePlInput");
+  const submitRename = async () => {
+    const nextName = renameInput.value.trim();
+    if (!nextName || nextName === pl.name) {
+      renameBox.classList.add("hidden");
+      renameBtn.classList.remove("hidden");
+      return;
+    }
+    try {
+      if (isCloudActive()) {
+        await window.GlassWaveCloud.renamePlaylist(pl.id, nextName);
+      } else {
+        await callBackend("rename_playlist", { playlistId: pl.id, name: nextName });
+        await loadPlaylists();
+        renderPlaylistView();
+      }
+      showToast(`Renamed playlist to "${nextName}"`);
+    } catch (err) {
+      showToast(`Rename failed: ${err?.message || err}`, 3500);
+    }
+  };
+  renameBtn.onclick = () => {
+    renameBtn.classList.add("hidden");
+    renameBox.classList.remove("hidden");
+    renameInput.focus();
+    renameInput.select();
+  };
+  document.getElementById("saveRenamePlBtn").onclick = submitRename;
+  document.getElementById("cancelRenamePlBtn").onclick = () => {
+    renameInput.value = pl.name;
+    renameBox.classList.add("hidden");
+    renameBtn.classList.remove("hidden");
+  };
+  renameInput.onkeydown = (e) => {
+    if (e.key === "Enter") submitRename();
+    else if (e.key === "Escape") document.getElementById("cancelRenamePlBtn").click();
+  };
+
   document.getElementById("deletePlBtn").onclick = async () => {
-    await callBackend("delete_playlist", { playlistId: pl.id });
-    state.activePlaylistId = null;
-    state.view = "home";
-    await loadPlaylists();
-    renderHome();
+    try {
+      playlistAdderState.open = false;
+      if (isCloudActive()) {
+        window.GlassWaveCloud.unsubscribePlaylistTracks();
+        await window.GlassWaveCloud.deletePlaylist(pl.id);
+      } else {
+        await callBackend("delete_playlist", { playlistId: pl.id });
+        await loadPlaylists();
+      }
+      state.activePlaylistId = null;
+      state.playlistTracks = [];
+      state.view = "home";
+      renderHome();
+      showToast(`Deleted "${pl.name}"`);
+    } catch (err) {
+      showToast(`Delete failed: ${err?.message || err}`, 3500);
+    }
   };
+
+  if (playlistAdderState.open) {
+    if (existingAdder) {
+      const heading = existingAdder.querySelector(".playlist-adder-heading");
+      if (heading) heading.textContent = `Add songs to "${pl.name}"`;
+      contentArea.append(existingAdder);
+      renderPlaylistAdderResults(pl);
+    } else {
+      contentArea.append(buildPlaylistAdderPanel(pl));
+    }
+  }
 
   if (tracks.length) {
     contentArea.append(buildTrackTable(tracks, pl.id));
   } else {
-    contentArea.innerHTML += `<p style="color:var(--muted);">This playlist is empty. Search for tracks and click <strong>+ Playlist</strong> to add them.</p>`;
+    const emptyP = document.createElement("p");
+    emptyP.style.color = "var(--muted)";
+    emptyP.innerHTML = `This playlist is empty. Click <strong>+ Add Songs</strong> above or click <strong>+ Playlist</strong> on any track.`;
+    contentArea.append(emptyP);
   }
 }
 
@@ -1021,8 +1808,15 @@ function buildTrackTable(tracks, playlistId) {
   const playingId = state.queue[state.currentIndex]?.source_id;
 
   tracks.forEach((track, i) => {
+    const unavailable = isTrackUnavailableHere(track);
     const row = document.createElement("div");
-    row.className = "track-row" + (track.source_id === playingId ? " playing" : "");
+    row.className =
+      "track-row" +
+      (track.source_id === playingId ? " playing" : "") +
+      (unavailable ? " unavailable" : "");
+    const badgeHtml = unavailable
+      ? `<span class="badge other-device" title="Local file stored on another device">Other PC</span>`
+      : `<span class="badge ${esc(track.platform)}">${esc(track.platform)}</span>`;
     row.innerHTML = `
       <div class="track-num">${i + 1}</div>
       <div class="track-thumb">${track.thumbnail_url ? `<img src="${esc(track.thumbnail_url)}" alt="" />` : "♫"}</div>
@@ -1030,26 +1824,41 @@ function buildTrackTable(tracks, playlistId) {
         <div class="track-title">${esc(track.title)}</div>
         <div class="track-artist">${esc(track.artist)}</div>
       </div>
-      <div><span class="badge ${esc(track.platform)}">${esc(track.platform)}</span></div>
+      <div>${badgeHtml}</div>
       <div class="track-dur">${track.duration_secs ? fmtTime(track.duration_secs) : "—"}</div>
       <div class="row-actions"></div>`;
 
-    row.onmouseenter = () => scheduleHoverPrefetch(track);
-    row.onmouseleave = () => clearTimeout(hoverPrefetchTimer);
+    if (!unavailable) {
+      row.onmouseenter = () => scheduleHoverPrefetch(track);
+      row.onmouseleave = () => clearTimeout(hoverPrefetchTimer);
+    }
     row.querySelector(".track-thumb").onclick = () => playTrack(track, tracks);
     row.querySelector(".track-meta").onclick = () => playTrack(track, tracks);
 
     const actions = row.querySelector(".row-actions");
-    const qBtn = document.createElement("button");
-    qBtn.className = "pill-btn";
-    qBtn.textContent = "+ Queue";
-    qBtn.onclick = (e) => {
-      e.stopPropagation();
-      state.queue.push(track);
-      showToast(`Added "${track.title}" to queue`);
-      if (state.drawerOpen && state.drawerTab === "queue") renderDrawer();
-    };
-    actions.append(qBtn);
+    if (!unavailable) {
+      const qBtn = document.createElement("button");
+      qBtn.className = "pill-btn";
+      qBtn.textContent = "+ Queue";
+      qBtn.onclick = (e) => {
+        e.stopPropagation();
+        state.queue.push(track);
+        showToast(`Added "${track.title}" to queue`);
+        if (state.drawerOpen && state.drawerTab === "queue") renderDrawer();
+      };
+      actions.append(qBtn);
+    }
+
+    if (!unavailable) {
+      const addBtn = document.createElement("button");
+      addBtn.className = "pill-btn";
+      addBtn.textContent = "+ Playlist";
+      addBtn.onclick = (e) => {
+        e.stopPropagation();
+        openPlaylistPicker(track);
+      };
+      actions.append(addBtn);
+    }
 
     if (playlistId !== null) {
       const rmBtn = document.createElement("button");
@@ -1057,23 +1866,19 @@ function buildTrackTable(tracks, playlistId) {
       rmBtn.textContent = "Remove";
       rmBtn.onclick = async (e) => {
         e.stopPropagation();
-        await callBackend("remove_track_from_playlist", { playlistId, sourceId: track.source_id });
-        await loadPlaylists();
-        await openPlaylist(playlistId);
+        try {
+          if (isCloudActive()) {
+            await window.GlassWaveCloud.removeTrackFromPlaylist(playlistId, track.source_id);
+          } else {
+            await callBackend("remove_track_from_playlist", { playlistId, sourceId: track.source_id });
+            await loadPlaylists();
+            await openPlaylist(playlistId);
+          }
+        } catch (err) {
+          showToast(`Remove failed: ${err?.message || err}`, 3500);
+        }
       };
       actions.append(rmBtn);
-    } else if (state.playlists.length) {
-      const addBtn = document.createElement("button");
-      addBtn.className = "pill-btn";
-      addBtn.textContent = "+ Playlist";
-      addBtn.onclick = async (e) => {
-        e.stopPropagation();
-        const target = state.playlists.find(p => p.id === state.activePlaylistId) || state.playlists[0];
-        await callBackend("add_track_to_playlist", { playlistId: target.id, track });
-        await loadPlaylists();
-        showToast(`Saved to "${target.name}"`);
-      };
-      actions.append(addBtn);
     }
 
     table.append(row);
@@ -1145,7 +1950,12 @@ function renderDrawer() {
         <div class="playlist-info">
           <div class="playlist-name">${esc(t.title)}</div>
           <div class="playlist-sub">${esc(t.artist)}</div>
-        </div>`;
+        </div>
+        <button class="queue-add-pl-btn" type="button" title="Add to playlist">+</button>`;
+      item.querySelector(".queue-add-pl-btn")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openPlaylistPicker(t);
+      });
       item.onmouseenter = () => scheduleHoverPrefetch(t);
       item.onmouseleave = () => clearTimeout(hoverPrefetchTimer);
       item.onclick = () => {
@@ -1200,9 +2010,14 @@ function syncActiveLyric(posSecs, instantScroll = false) {
 document.querySelectorAll(".nav-btn").forEach(btn => {
   btn.onclick = async () => {
     state.view = btn.dataset.view;
+    if (isCloudActive()) {
+      window.GlassWaveCloud.unsubscribePlaylistTracks();
+    }
     updateNavHighlight();
+    renderPlaylistsSidebar();
     if (state.view === "local") {
       state.localTracks = await callBackend("list_local_tracks").catch(() => []);
+      await refreshLocalAvailability(state.localTracks);
     } else if (state.view === "home") {
       await refreshHomeData();
     }
@@ -1285,17 +2100,31 @@ document.getElementById("openPlaylistModalBtn").onclick = () => {
 
 document.getElementById("createPlaylistBtn").onclick = async () => {
   const input = document.getElementById("newPlaylistInput");
-  if (!input.value.trim()) return;
+  const name = input.value.trim();
+  if (!name) return;
   try {
-    const pl = await callBackend("create_playlist", { name: input.value.trim() });
+    let pl;
+    if (isCloudActive()) {
+      pl = await window.GlassWaveCloud.createPlaylist(name);
+      if (!state.playlists.some(p => String(p.id) === String(pl.id))) {
+        state.playlists = [pl, ...state.playlists];
+        renderPlaylistsSidebar();
+      }
+    } else {
+      pl = await callBackend("create_playlist", { name });
+      await loadPlaylists();
+    }
     input.value = "";
     document.getElementById("newPlaylistBox").classList.add("hidden");
-    await loadPlaylists();
     openPlaylist(pl.id);
   } catch (err) {
-    showToast(String(err), 3000);
+    showToast(String(err?.message || err), 3500);
   }
 };
+
+document.getElementById("newPlaylistInput")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") document.getElementById("createPlaylistBtn").click();
+});
 
 document.getElementById("playPauseBtn").onclick = () => {
   if (!audio.src) return;
@@ -1457,17 +2286,61 @@ audio.addEventListener("seeked", () => {
 });
 
 audio.addEventListener("play", () => {
+  if (audioCtx && audioCtx.state === "suspended") {
+    audioCtx.resume().catch(() => {});
+  }
   resetSmoothClock();
+  resetAudioHealth(false);
+  startAudioWatchdog();
   startLyricLoop();
   updateFocusVideoPlayback();
 });
 
+audio.addEventListener("playing", () => {
+  if (audioCtx && audioCtx.state === "suspended") {
+    audioCtx.resume().catch(() => {});
+  }
+  isAudioBuffering = false;
+  document.body.classList.add("is-playing");
+  lastAudioProgressTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+  lastAudioProgressAt = performance.now();
+  resetSmoothClock();
+  startVisualizerLoop();
+  startLyricLoop();
+  updateFocusVideoPlayback();
+});
+
+audio.addEventListener("waiting", () => {
+  isAudioBuffering = true;
+  focusBgVideo?.pause();
+});
+
+audio.addEventListener("stalled", () => {
+  if (audio.paused || audio.ended || isRecoveringAudio) return;
+  isAudioBuffering = true;
+  focusBgVideo?.pause();
+});
+
+audio.addEventListener("error", () => {
+  focusBgVideo?.pause();
+  if (!audio.src || isRecoveringAudio || pendingSeekTime !== null) return;
+  if (state.queue[state.currentIndex]) {
+    recoverStalledAudio("media-error");
+  }
+});
+
 audio.addEventListener("pause", () => {
+  isAudioBuffering = false;
+  if (pendingSeekTime === null && !isRecoveringAudio) {
+    document.body.classList.remove("is-playing");
+  }
   resetSmoothClock();
   focusBgVideo?.pause();
 });
 
 audio.onended = () => {
+  isAudioBuffering = false;
+  focusBgVideo?.pause();
   if (state.repeat) {
     audio.currentTime = 0;
     audio.play();
@@ -1481,12 +2354,152 @@ audio.onended = () => {
   }
 };
 
+let cloudBound = false;
+
+function bindCloudSync() {
+  if (cloudBound || !window.GlassWaveCloud) return;
+  cloudBound = true;
+
+  const signInBtn = document.getElementById("googleSignInBtn");
+  const signInLabel = document.getElementById("googleSignInLabel");
+  const signOutBtn = document.getElementById("googleSignOutBtn");
+  const pendingActions = document.getElementById("authPendingActions");
+  const copyAuthLinkBtn = document.getElementById("copyAuthLinkBtn");
+  const cancelAuthBtn = document.getElementById("cancelAuthBtn");
+  let lastAuthUrl = "";
+
+  copyAuthLinkBtn?.addEventListener("click", async () => {
+    if (!lastAuthUrl) return;
+    try {
+      await navigator.clipboard.writeText(lastAuthUrl);
+      showToast("Sign-in link copied — paste it into Chrome or Edge!");
+    } catch {
+      showToast(lastAuthUrl, 6000);
+    }
+  });
+
+  cancelAuthBtn?.addEventListener("click", () => {
+    window.GlassWaveCloud.cancelSignIn?.();
+  });
+
+  signInBtn?.addEventListener("click", async () => {
+    signInBtn.disabled = true;
+    lastAuthUrl = "";
+    if (signInLabel) signInLabel.textContent = "Waiting for browser...";
+    pendingActions?.classList.remove("hidden");
+    showToast("Opening Google Sign-In in your browser...", 4500);
+    try {
+      await window.GlassWaveCloud.signInWithGoogle((url) => {
+        lastAuthUrl = url || "";
+      });
+      showToast("Signed in — Cloud Sync is live!");
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (!msg.includes("superseded") && !msg.includes("cancelled")) {
+        showToast(`Sign-in failed: ${msg}`, 4500);
+      } else if (msg.includes("cancelled")) {
+        showToast("Sign-in cancelled");
+      }
+    } finally {
+      signInBtn.disabled = false;
+      pendingActions?.classList.add("hidden");
+      if (signInLabel) signInLabel.textContent = "Sign in with Google";
+    }
+  });
+
+  signOutBtn?.addEventListener("click", async () => {
+    try {
+      await window.GlassWaveCloud.signOut();
+      showToast("Signed out — switched to local mode");
+    } catch (err) {
+      showToast(`Sign-out failed: ${err?.message || err}`, 3500);
+    }
+  });
+
+  window.GlassWaveCloud.init({
+    onAuthChange: async (user) => {
+      const wasCloud = state.cloudMode;
+      state.cloudUser = user;
+      state.cloudMode = Boolean(user);
+      renderAccountUI();
+
+      if (user) {
+        if (!wasCloud) {
+          state.activePlaylistId = null;
+          state.playlistTracks = [];
+          if (state.view === "playlist") {
+            state.view = "home";
+            updateNavHighlight();
+          }
+          state.playlists = [];
+          state.recentTracks = [];
+          renderPlaylistsSidebar();
+          if (state.view === "home") renderHome();
+        }
+      } else {
+        state.activePlaylistId = null;
+        state.playlistTracks = [];
+        if (state.view === "playlist") {
+          state.view = "home";
+          updateNavHighlight();
+        }
+        await loadPlaylists();
+        await refreshHomeData();
+        renderMainView();
+      }
+    },
+    onPlaylists: (items) => {
+      if (!state.cloudMode) return;
+      state.playlists = items;
+      renderPlaylistsSidebar();
+      if (pickerTrack) renderPlaylistPickerList();
+      if (state.view === "playlist") {
+        const stillExists = items.some((p) => String(p.id) === String(state.activePlaylistId));
+        if (!stillExists) {
+          window.GlassWaveCloud.unsubscribePlaylistTracks();
+          state.activePlaylistId = null;
+          state.playlistTracks = [];
+          state.view = "home";
+          updateNavHighlight();
+          renderHome();
+        } else {
+          renderPlaylistView();
+        }
+      }
+    },
+    onPlaylistTracks: async (playlistId, tracks) => {
+      if (!state.cloudMode || String(state.activePlaylistId) !== String(playlistId)) return;
+      await refreshLocalAvailability(tracks);
+      if (String(state.activePlaylistId) !== String(playlistId)) return;
+      state.playlistTracks = tracks;
+      if (state.view === "playlist") renderPlaylistView();
+    },
+    onRecents: async (tracks) => {
+      if (!state.cloudMode) return;
+      await refreshLocalAvailability(tracks);
+      state.recentTracks = tracks;
+      if (state.view === "home") renderHome();
+    },
+    onError: (msg) => {
+      showToast(msg, 4500);
+    },
+  });
+}
+
+if (window.GlassWaveCloud) {
+  bindCloudSync();
+} else {
+  window.addEventListener("glasswave-cloud-ready", bindCloudSync, { once: true });
+}
+
 // Initial boot
 (async () => {
   audio.volume = 0.85;
+  renderAccountUI();
   await loadPlaylists();
   await refreshHomeData();
   renderHome();
+  window.addEventListener("resize", redrawStaticTimeline);
 
   // Auto-download self-contained yt-dlp binary on first launch (zero PATH setup)
   if (invoke) {
@@ -1540,6 +2553,10 @@ document.getElementById("exitFocusBtn")?.addEventListener("click", () => {
 
 
 window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && pickerTrack) {
+    closePlaylistPicker();
+    return;
+  }
   if (e.key === "Escape" && state.focusMode) {
     setFocusMode(false);
     return;

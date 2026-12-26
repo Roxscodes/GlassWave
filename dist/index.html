@@ -27,11 +27,22 @@
     </button>
 
     <div class="focus-grid">
-      <!-- Left: Large Album Art + Centered Title & Artist -->
+      <!-- Left: Large Album Art Sleeve + Peeking Spinning Vinyl Record -->
       <div class="focus-art-col">
-        <div class="focus-cover-frame">
-          <img id="focusCover" class="focus-cover hidden" alt="" />
-          <div id="focusCoverFallback" class="focus-cover-fallback">♫</div>
+        <div id="focusVinylStage" class="focus-vinyl-stage">
+          <div class="vinyl-disc-wrap focus-vinyl-wrap" aria-hidden="true">
+            <div class="vinyl-rotor focus-vinyl-disc">
+              <div class="vinyl-sheen"></div>
+              <div class="vinyl-label">
+                <img id="focusVinylLabelImg" class="vinyl-label-img hidden" alt="" />
+                <div class="vinyl-spindle"></div>
+              </div>
+            </div>
+          </div>
+          <div class="focus-cover-frame">
+            <img id="focusCover" class="focus-cover hidden" alt="" />
+            <div id="focusCoverFallback" class="focus-cover-fallback">♫</div>
+          </div>
         </div>
         <div id="focusTitle" class="focus-title">Nothing playing</div>
         <div id="focusArtist" class="focus-artist">Pick a track to start</div>
@@ -54,7 +65,12 @@
       </div>
 
       <div class="focus-controls-row">
-        <div class="focus-controls-spacer"></div>
+        <div class="focus-controls-spacer">
+          <button id="focusAddPlaylistBtn" class="pill-toggle focus-add-pl-btn hidden" type="button" title="Add current track to playlist">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
+            <span>Playlist</span>
+          </button>
+        </div>
         <div class="focus-transport-center">
           <button id="focusShuffleBtn" class="icon-btn" title="Shuffle">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>
@@ -114,6 +130,38 @@
 
         <div id="playlistList" class="playlist-list"></div>
       </div>
+
+      <!-- GOOGLE CLOUD SYNC ACCOUNT FOOTER -->
+      <div id="accountBox" class="account-box">
+        <div id="signedOutView" class="account-signed-out">
+          <button id="googleSignInBtn" class="google-signin-btn" type="button">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.55-.2-2.27H12v4.3h6.45a5.52 5.52 0 0 1-2.39 3.62v3h3.87c2.26-2.08 3.56-5.15 3.56-8.65z"/><path fill="#34A853" d="M12 24c3.24 0 5.95-1.07 7.93-2.9l-3.87-3c-1.07.72-2.45 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.28v3.09A12 12 0 0 0 12 24z"/><path fill="#FBBC05" d="M5.28 14.3A7.2 7.2 0 0 1 4.9 12c0-.8.14-1.57.38-2.3V6.61H1.28A12 12 0 0 0 0 12c0 1.94.46 3.77 1.28 5.39l4-3.09z"/><path fill="#EA4335" d="M12 4.75c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.28 6.61l4 3.09c.95-2.84 3.6-4.95 6.72-4.95z"/></svg>
+            <span id="googleSignInLabel">Sign in with Google</span>
+          </button>
+          <div id="authPendingActions" class="auth-pending-actions hidden">
+            <button id="copyAuthLinkBtn" class="auth-mini-btn" type="button">Copy link</button>
+            <button id="cancelAuthBtn" class="auth-mini-btn" type="button">Cancel</button>
+          </div>
+          <div class="account-hint">Guest mode · Local SQLite</div>
+        </div>
+
+        <div id="signedInView" class="account-signed-in hidden">
+          <div class="account-avatar-wrap">
+            <img id="accountAvatar" class="account-avatar hidden" alt="" referrerpolicy="no-referrer" />
+            <div id="accountAvatarFallback" class="account-avatar-fallback">G</div>
+          </div>
+          <div class="account-meta">
+            <div id="accountName" class="account-name">Signed in</div>
+            <div class="account-status">
+              <span class="sync-dot"></span>
+              <span id="accountSub">Cloud Sync Live</span>
+            </div>
+          </div>
+          <button id="googleSignOutBtn" class="icon-btn" title="Sign out">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          </button>
+        </div>
+      </div>
     </aside>
 
     <!-- MAIN CONTENT PANE -->
@@ -157,16 +205,30 @@
   <footer id="playerBar" class="player-bar glass-panel">
     <!-- Left: Clickable Now Playing (opens Full-Window Focus Mode) -->
     <div id="nowPlayingTrigger" class="player-left clickable" title="Click to expand Full-Window Now Playing">
-      <div id="npCoverWrap" class="np-cover-wrap">
-        <img id="npCover" class="np-cover hidden" alt="" />
-        <div id="npCoverFallback" class="np-cover-fallback">♫</div>
-        <div class="np-expand-hint">⤢</div>
+      <div id="npVinylStage" class="np-vinyl-stage">
+        <div class="vinyl-disc-wrap np-vinyl-wrap" aria-hidden="true">
+          <div class="vinyl-rotor np-vinyl-disc">
+            <div class="vinyl-sheen"></div>
+            <div class="vinyl-label np-vinyl-label">
+              <img id="npVinylLabelImg" class="vinyl-label-img hidden" alt="" />
+              <div class="vinyl-spindle np-vinyl-spindle"></div>
+            </div>
+          </div>
+        </div>
+        <div id="npCoverWrap" class="np-cover-wrap">
+          <img id="npCover" class="np-cover hidden" alt="" />
+          <div id="npCoverFallback" class="np-cover-fallback">♫</div>
+          <div class="np-expand-hint">⤢</div>
+        </div>
       </div>
       <div class="np-meta">
         <div id="npTitle" class="np-title">Nothing playing</div>
         <div id="npArtist" class="np-artist">Search a track to start streaming</div>
       </div>
       <span id="npBadge" class="badge hidden"></span>
+      <button id="npAddPlaylistBtn" class="icon-btn np-add-pl-btn hidden" type="button" title="Add to playlist">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>
+      </button>
     </div>
 
     <!-- Center: Transport cleanly above the Wave Timeline (zero overlap) -->
@@ -215,7 +277,29 @@
     </div>
   </footer>
 
+  <!-- ADD TO PLAYLIST PICKER MODAL -->
+  <div id="playlistPickerModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pickerModalTitle">
+    <div class="modal-card glass-panel">
+      <div class="modal-header">
+        <h3 id="pickerModalTitle" class="modal-title">Add to Playlist</h3>
+        <button id="closePickerModalBtn" class="icon-btn" type="button" title="Close">✕</button>
+      </div>
+
+      <div id="pickerTrackPreview" class="picker-track-preview"></div>
+
+      <div class="picker-create-row">
+        <input id="pickerNewPlaylistInput" type="text" maxlength="80" placeholder="New playlist name..." />
+        <button id="pickerCreateAndAddBtn" class="pill-btn accent" type="button">Create &amp; Add</button>
+      </div>
+
+      <div id="pickerStatus" class="picker-status hidden"></div>
+
+      <div id="pickerPlaylistList" class="picker-playlist-list"></div>
+    </div>
+  </div>
+
   <audio id="audio" crossorigin="anonymous" preload="auto"></audio>
+  <script type="module" src="cloudSync.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

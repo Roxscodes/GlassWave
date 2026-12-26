@@ -7,12 +7,13 @@ mod providers;
 mod stream_server;
 
 use db::Db;
-use models::{LyricLine, PlayReadyResponse, Playlist, Track};
+use models::{GoogleAuthStart, GoogleAuthTokens, LyricLine, PlayReadyResponse, Playlist, Track};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use stream_server::StreamRegistry;
+use stream_server::{AuthBroker, StreamRegistry};
 use tauri::{Manager, State};
 
 type SearchCache = Arc<Mutex<HashMap<String, (Instant, Vec<Track>)>>>;
@@ -24,13 +25,37 @@ struct AppState {
     bin_dir: PathBuf,
     audio_port: u16,
     streams: StreamRegistry,
+    auth_broker: AuthBroker,
     http_agent: ureq::Agent,
     in_flight: InFlightMap,
     search_cache: SearchCache,
 }
 
+fn resolve_target_for_track(track: &Track) -> String {
+    let trimmed = track.source_id.trim();
+    if track.platform.eq_ignore_ascii_case("audius") {
+        if let Some(ref aid) = track.audius_id {
+            let clean = aid.trim();
+            if !clean.is_empty() {
+                return format!("audius://{clean}");
+            }
+        }
+    } else if track.platform.eq_ignore_ascii_case("youtube") {
+        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+            if let Some(ref vid) = track.video_id {
+                let clean = vid.trim();
+                if !clean.is_empty() {
+                    return format!("https://www.youtube.com/watch?v={clean}");
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 fn resolve_and_cache_stream(
     source_id: &str,
+    resolve_url: &str,
     bin_dir: &PathBuf,
     streams: &StreamRegistry,
     in_flight: &InFlightMap,
@@ -70,7 +95,7 @@ fn resolve_and_cache_stream(
         return guard.clone().unwrap_or(Ok(()));
     }
 
-    let res = match providers::resolve_stream_url(source_id, bin_dir) {
+    let res = match providers::resolve_stream_url(resolve_url, bin_dir) {
         Ok(resolved) => {
             stream_server::put_upstream(
                 streams,
@@ -177,14 +202,23 @@ async fn prefetch_track(state: State<'_, AppState>, track: Track) -> Result<bool
     }
 
     let source_id = track.source_id.clone();
+    let resolve_url = resolve_target_for_track(&track);
     let bin_dir = state.bin_dir.clone();
     let streams = state.streams.clone();
     let in_flight = state.in_flight.clone();
     let agent = state.http_agent.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        resolve_and_cache_stream(&source_id, &bin_dir, &streams, &in_flight, &agent, true)
-            .map(|_| true)
+        resolve_and_cache_stream(
+            &source_id,
+            &resolve_url,
+            &bin_dir,
+            &streams,
+            &in_flight,
+            &agent,
+            true,
+        )
+        .map(|_| true)
     })
     .await
     .map_err(|e| format!("Prefetch task error: {e}"))?
@@ -254,11 +288,20 @@ async fn prepare_track(
     let in_flight = state.in_flight.clone();
     let agent = state.http_agent.clone();
     let sid_bg = source_id.clone();
+    let resolve_url = resolve_target_for_track(&track);
 
     let streams_bg = streams.clone();
     let agent_bg = agent.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        resolve_and_cache_stream(&sid_bg, &bin_dir, &streams_bg, &in_flight, &agent_bg, false)
+        resolve_and_cache_stream(
+            &sid_bg,
+            &resolve_url,
+            &bin_dir,
+            &streams_bg,
+            &in_flight,
+            &agent_bg,
+            false,
+        )
     })
     .await
     .map_err(|e| format!("Resolve task error: {e}"))??;
@@ -273,6 +316,68 @@ async fn prepare_track(
     let video_url = stream_server::get_upstream(&streams, &video_key).map(|_| {
         format!(
             "http://127.0.0.1:{audio_port}/proxy?id={}",
+            urlencoding::encode(&video_key)
+        )
+    });
+    Ok(PlayReadyResponse {
+        stream_url,
+        video_url,
+        local_path: String::new(),
+    })
+}
+
+/// Forces a fresh upstream CDN resolve when a remote stream stalls or its signed URL expires.
+#[tauri::command]
+async fn refresh_track_stream(
+    state: State<'_, AppState>,
+    track: Track,
+) -> Result<PlayReadyResponse, String> {
+    if track.platform.eq_ignore_ascii_case("local") || track.source_id.starts_with("local://") {
+        return prepare_track(state, track).await;
+    }
+
+    let source_id = track.source_id.clone();
+    let audio_port = state.audio_port;
+    let streams = state.streams.clone();
+    let bin_dir = state.bin_dir.clone();
+    let in_flight = state.in_flight.clone();
+    let agent = state.http_agent.clone();
+
+    stream_server::invalidate_upstream(&streams, &source_id);
+
+    let sid_bg = source_id.clone();
+    let resolve_url = resolve_target_for_track(&track);
+    let streams_bg = streams.clone();
+    let agent_bg = agent.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        resolve_and_cache_stream(
+            &sid_bg,
+            &resolve_url,
+            &bin_dir,
+            &streams_bg,
+            &in_flight,
+            &agent_bg,
+            false,
+        )
+    })
+    .await
+    .map_err(|e| format!("Refresh task error: {e}"))??;
+
+    stream_server::cache_full_track_async(agent, streams.clone(), source_id.clone());
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+
+    let stream_url = format!(
+        "http://127.0.0.1:{audio_port}/proxy?id={}&r={stamp}",
+        urlencoding::encode(&source_id)
+    );
+    let video_key = format!("video::{source_id}");
+    let video_url = stream_server::get_upstream(&streams, &video_key).map(|_| {
+        format!(
+            "http://127.0.0.1:{audio_port}/proxy?id={}&r={stamp}",
             urlencoding::encode(&video_key)
         )
     });
@@ -356,9 +461,123 @@ fn create_playlist(state: State<'_, AppState>, name: String) -> Result<Playlist,
 }
 
 #[tauri::command]
+fn rename_playlist(
+    state: State<'_, AppState>,
+    playlist_id: i64,
+    name: String,
+) -> Result<(), String> {
+    let db = state.db.lock().map_err(|_| "DB lock error")?;
+    db.rename_playlist(playlist_id, &name)
+}
+
+#[tauri::command]
 fn delete_playlist(state: State<'_, AppState>, playlist_id: i64) -> Result<(), String> {
     let db = state.db.lock().map_err(|_| "DB lock error")?;
     db.delete_playlist(playlist_id)
+}
+
+#[tauri::command]
+fn check_local_files_exist(paths: Vec<String>) -> Vec<bool> {
+    paths
+        .into_iter()
+        .map(|p| {
+            let clean = p.strip_prefix("local://").unwrap_or(&p);
+            !clean.trim().is_empty() && PathBuf::from(clean).is_file()
+        })
+        .collect()
+}
+
+fn open_url_in_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let cmd_ok = Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        if !cmd_ok {
+            let explorer_ok = Command::new("explorer.exe")
+                .arg(url)
+                .spawn()
+                .is_ok();
+            if !explorer_ok {
+                let ps_cmd = format!("Start-Process '{}'", url.replace('\'', "''"));
+                let _ = Command::new("powershell")
+                    .args(["-NoProfile", "-Command", &ps_cmd])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+#[tauri::command]
+fn begin_google_auth(state: State<'_, AppState>) -> Result<GoogleAuthStart, String> {
+    let broker = state.auth_broker.clone();
+    let port = state.audio_port;
+    let (session_id, _slot) = stream_server::create_auth_session(&broker)?;
+    let auth_url = format!(
+        "http://localhost:{port}/auth?session={}",
+        urlencoding::encode(&session_id)
+    );
+    open_url_in_browser(&auth_url);
+    Ok(GoogleAuthStart {
+        session_id,
+        auth_url,
+    })
+}
+
+#[tauri::command]
+async fn wait_google_auth(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<GoogleAuthTokens, String> {
+    let broker = state.auth_broker.clone();
+    let Some(slot) = stream_server::get_auth_slot(&broker, &session_id) else {
+        return Err("Sign-in session expired. Please try again.".to_string());
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let (lock, cvar) = &*slot;
+        let mut guard = lock
+            .lock()
+            .map_err(|_| "Auth wait lock error".to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while guard.is_none() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                stream_server::remove_auth_session(&broker, &session_id);
+                return Err("Google Sign-In timed out. Please try again.".to_string());
+            };
+            let (new_guard, wait_res) = cvar
+                .wait_timeout(guard, remaining)
+                .map_err(|_| "Auth wait error".to_string())?;
+            guard = new_guard;
+            if wait_res.timed_out() && guard.is_none() {
+                stream_server::remove_auth_session(&broker, &session_id);
+                return Err("Google Sign-In timed out. Please try again.".to_string());
+            }
+        }
+        guard
+            .take()
+            .unwrap_or_else(|| Err("Sign-in cancelled".to_string()))
+    })
+    .await
+    .map_err(|e| format!("Auth task error: {e}"))?
+}
+
+#[tauri::command]
+fn cancel_google_auth(state: State<'_, AppState>, session_id: String) {
+    stream_server::cancel_auth_session(&state.auth_broker, &session_id);
 }
 
 #[tauri::command]
@@ -389,8 +608,13 @@ fn remove_track_from_playlist(
 
 fn main() {
     let streams = stream_server::new_stream_registry();
+    let auth_broker = stream_server::new_auth_broker();
     let http_agent = stream_server::create_agent();
-    let audio_port = stream_server::start_audio_server(streams.clone(), http_agent.clone());
+    let audio_port = stream_server::start_audio_server(
+        streams.clone(),
+        http_agent.clone(),
+        auth_broker.clone(),
+    );
 
     tauri::Builder::default()
         .setup(move |app| {
@@ -408,6 +632,7 @@ fn main() {
                 bin_dir,
                 audio_port,
                 streams,
+                auth_broker,
                 http_agent,
                 in_flight: Arc::new(Mutex::new(HashMap::new())),
                 search_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -426,16 +651,22 @@ fn main() {
             search_tracks,
             prefetch_track,
             prepare_track,
+            refresh_track_stream,
             get_lyrics,
             pick_and_scan_local_folder,
             list_local_tracks,
             list_recent_tracks,
             list_playlists,
             create_playlist,
+            rename_playlist,
             delete_playlist,
             get_playlist_tracks,
             add_track_to_playlist,
             remove_track_from_playlist,
+            check_local_files_exist,
+            begin_google_auth,
+            wait_google_auth,
+            cancel_google_auth,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running GlassWave");

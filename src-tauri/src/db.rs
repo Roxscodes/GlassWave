@@ -207,6 +207,20 @@ impl Db {
         })
     }
 
+    pub fn rename_playlist(&self, playlist_id: i64, name: &str) -> Result<(), String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Playlist name cannot be empty".into());
+        }
+        self.conn
+            .execute(
+                "UPDATE playlists SET name = ?2 WHERE id = ?1",
+                params![playlist_id, trimmed],
+            )
+            .map_err(|e| format!("Could not rename playlist: {e}"))?;
+        Ok(())
+    }
+
     pub fn delete_playlist(&self, playlist_id: i64) -> Result<(), String> {
         self.conn
             .execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])
@@ -291,5 +305,7 @@ fn row_to_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         duration_secs: dur.and_then(|d| u64::try_from(d).ok()),
         thumbnail_url: row.get(5)?,
         local_path: row.get(6)?,
+        video_id: None,
+        audius_id: None,
     })
 }

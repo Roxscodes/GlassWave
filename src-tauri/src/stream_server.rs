@@ -1,9 +1,11 @@
+use crate::models::GoogleAuthTokens;
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
@@ -40,9 +42,84 @@ pub struct UpstreamEntry {
 }
 
 pub type StreamRegistry = Arc<Mutex<HashMap<String, UpstreamEntry>>>;
+pub type AuthSlot = Arc<(Mutex<Option<Result<GoogleAuthTokens, String>>>, Condvar)>;
+pub type AuthBroker = Arc<Mutex<HashMap<String, AuthSlot>>>;
+
+static AUTH_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn new_stream_registry() -> StreamRegistry {
     Arc::new(Mutex::new(HashMap::new()))
+}
+
+pub fn new_auth_broker() -> AuthBroker {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
+pub fn create_auth_session(broker: &AuthBroker) -> Result<(String, AuthSlot), String> {
+    let seq = AUTH_SESSION_SEQ.fetch_add(1, Ordering::SeqCst);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let session_id = format!("gw_{ts:x}_{seq:x}");
+    let slot: AuthSlot = Arc::new((Mutex::new(None), Condvar::new()));
+
+    let mut map = broker
+        .lock()
+        .map_err(|_| "Auth broker lock error".to_string())?;
+    for (_, old_slot) in map.drain() {
+        let (lock, cvar) = &*old_slot;
+        if let Ok(mut guard) = lock.lock() {
+            if guard.is_none() {
+                *guard = Some(Err("Sign-in superseded by a newer request".to_string()));
+                cvar.notify_all();
+            }
+        }
+    }
+    map.insert(session_id.clone(), slot.clone());
+    Ok((session_id, slot))
+}
+
+pub fn get_auth_slot(broker: &AuthBroker, session_id: &str) -> Option<AuthSlot> {
+    broker.lock().ok().and_then(|m| m.get(session_id).cloned())
+}
+
+pub fn remove_auth_session(broker: &AuthBroker, session_id: &str) {
+    if let Ok(mut map) = broker.lock() {
+        map.remove(session_id);
+    }
+}
+
+pub fn cancel_auth_session(broker: &AuthBroker, session_id: &str) {
+    complete_auth_session(broker, session_id, Err("Sign-in cancelled".to_string()));
+}
+
+fn complete_auth_session(
+    broker: &AuthBroker,
+    session_id: &str,
+    result: Result<GoogleAuthTokens, String>,
+) -> bool {
+    let slot = broker.lock().ok().and_then(|mut m| m.remove(session_id));
+    if let Some(slot) = slot {
+        let (lock, cvar) = &*slot;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(result);
+            cvar.notify_all();
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthCallbackPayload {
+    session: String,
+    #[serde(rename = "idToken")]
+    id_token: Option<String>,
+    #[serde(rename = "accessToken")]
+    access_token: Option<String>,
+    error: Option<String>,
 }
 
 pub fn create_agent() -> ureq::Agent {
@@ -84,6 +161,56 @@ pub fn get_upstream(registry: &StreamRegistry, source_id: &str) -> Option<Upstre
         Some(entry.clone())
     } else {
         None
+    }
+}
+
+pub fn invalidate_upstream(registry: &StreamRegistry, source_id: &str) {
+    if let Ok(mut map) = registry.lock() {
+        map.remove(source_id);
+        map.remove(&format!("video::{source_id}"));
+    }
+}
+
+fn fetch_upstream_range(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &HashMap<String, String>,
+    range: Option<&str>,
+) -> Result<ureq::Response, ureq::Error> {
+    let build_and_call = |ag: &ureq::Agent| {
+        let mut req = ag.get(url);
+        for (k, v) in headers {
+            let lower = k.to_ascii_lowercase();
+            if lower == "range" || lower == "host" || lower == "accept-encoding" {
+                continue;
+            }
+            req = req.set(k, v);
+        }
+        if let Some(r) = range {
+            req = req.set("Range", r);
+        }
+        req.call()
+    };
+
+    match build_and_call(agent) {
+        Ok(r) => Ok(r),
+        Err(ureq::Error::Status(code, resp)) if code < 500 => Err(ureq::Error::Status(code, resp)),
+        Err(first_err) => {
+            // Retry with a fresh non-pooled agent so dead keep-alive sockets never cause 502s
+            let mut last_err = first_err;
+            for delay_ms in [150u64, 420u64] {
+                thread::sleep(Duration::from_millis(delay_ms));
+                let fresh = create_agent();
+                match build_and_call(&fresh) {
+                    Ok(r) => return Ok(r),
+                    Err(ureq::Error::Status(code, resp)) if code < 500 => {
+                        return Err(ureq::Error::Status(code, resp));
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
+        }
     }
 }
 
@@ -212,75 +339,109 @@ pub fn cache_full_track_async(agent: ureq::Agent, registry: StreamRegistry, sour
             };
             let range_val = format!("bytes={start}-{end}");
 
-            let mut req = agent.get(&entry.stream_url);
-            for (k, v) in &entry.http_headers {
-                let lower = k.to_ascii_lowercase();
-                if lower == "range" || lower == "host" || lower == "accept-encoding" {
+            let mut chunk_ok = false;
+            let mut full_200_done = false;
+            for attempt in 0..3u8 {
+                if ACTIVE_CACHE_GEN.load(Ordering::Relaxed) != my_gen {
+                    return;
+                }
+                if attempt > 0 {
+                    thread::sleep(Duration::from_millis(200 * attempt as u64));
+                }
+                let call_agent = if attempt == 0 {
+                    agent.clone()
+                } else {
+                    create_agent()
+                };
+                let Ok(resp) = fetch_upstream_range(
+                    &call_agent,
+                    &entry.stream_url,
+                    &entry.http_headers,
+                    Some(&range_val),
+                ) else {
+                    continue;
+                };
+                let status = resp.status();
+                if status != 206 && status != 200 {
+                    return;
+                }
+
+                if let Some(ct) = resp.header("Content-Type") {
+                    content_type = ct.to_string();
+                }
+
+                if total_len.is_none() {
+                    let parsed_tot = resp
+                        .header("Content-Range")
+                        .and_then(|cr| cr.rsplit_once('/'))
+                        .and_then(|(_, tot)| tot.trim().parse::<u64>().ok())
+                        .or_else(|| {
+                            if status == 200 {
+                                resp.header("Content-Length")
+                                    .and_then(|s| s.parse::<u64>().ok())
+                            } else {
+                                None
+                            }
+                        });
+                    let Some(tot) = parsed_tot else {
+                        return;
+                    };
+                    if tot == 0 || tot > MAX_FULL_CACHE_BYTES {
+                        return;
+                    }
+                    total_len = Some(tot);
+                    buf.reserve((tot as usize).saturating_sub(buf.len()));
+                }
+
+                if status == 200 && start > 0 {
+                    return;
+                }
+
+                let expected_len = resp
+                    .header("Content-Length")
+                    .and_then(|s| s.parse::<usize>().ok());
+                let max_read = if status == 200 {
+                    MAX_FULL_CACHE_BYTES + 1
+                } else {
+                    end - start + 1
+                };
+
+                let mut chunk_buf = Vec::with_capacity(
+                    expected_len.unwrap_or((max_read as usize).min(PROXY_CHUNK_BYTES as usize)),
+                );
+                if resp
+                    .into_reader()
+                    .take(max_read)
+                    .read_to_end(&mut chunk_buf)
+                    .is_err()
+                {
                     continue;
                 }
-                req = req.set(k, v);
-            }
-            req = req.set("Range", &range_val);
-
-            let Ok(resp) = req.call() else {
-                return;
-            };
-            let status = resp.status();
-            if status != 206 && status != 200 {
-                return;
-            }
-
-            if let Some(ct) = resp.header("Content-Type") {
-                content_type = ct.to_string();
-            }
-
-            if total_len.is_none() {
-                let parsed_tot = resp
-                    .header("Content-Range")
-                    .and_then(|cr| cr.rsplit_once('/'))
-                    .and_then(|(_, tot)| tot.trim().parse::<u64>().ok())
-                    .or_else(|| {
-                        if status == 200 {
-                            resp.header("Content-Length")
-                                .and_then(|s| s.parse::<u64>().ok())
-                        } else {
-                            None
-                        }
-                    });
-                let Some(tot) = parsed_tot else {
-                    return;
-                };
-                if tot == 0 || tot > MAX_FULL_CACHE_BYTES {
+                if chunk_buf.is_empty() {
+                    continue;
+                }
+                if let Some(exp) = expected_len {
+                    if chunk_buf.len() < exp {
+                        // Upstream socket truncated this chunk mid-body; retry cleanly
+                        continue;
+                    }
+                }
+                if (buf.len() + chunk_buf.len()) as u64 > MAX_FULL_CACHE_BYTES {
                     return;
                 }
-                total_len = Some(tot);
-                buf.reserve((tot as usize).saturating_sub(buf.len()));
+
+                buf.extend_from_slice(&chunk_buf);
+                chunk_ok = true;
+                if status == 200 {
+                    full_200_done = true;
+                }
+                break;
             }
 
-            // If server ignored Range and returned 200 on offset > 0, abort cleanly
-            if status == 200 && start > 0 {
+            if !chunk_ok {
                 return;
             }
-
-            let max_read = if status == 200 {
-                MAX_FULL_CACHE_BYTES + 1
-            } else {
-                end - start + 1
-            };
-
-            let before = buf.len();
-            if resp
-                .into_reader()
-                .take(max_read)
-                .read_to_end(&mut buf)
-                .is_err()
-            {
-                return;
-            }
-            if buf.len() == before || buf.len() as u64 > MAX_FULL_CACHE_BYTES {
-                return;
-            }
-            if status == 200 {
+            if full_200_done {
                 break;
             }
         }
@@ -324,9 +485,14 @@ pub fn cache_full_track_async(agent: ureq::Agent, registry: StreamRegistry, sour
     });
 }
 
-/// Starts a tiny localhost Range-aware HTTP server with CORS enabled
-/// and pooled HTTP keep-alive connections for instant remote & local streaming.
-pub fn start_audio_server(registry: StreamRegistry, agent: ureq::Agent) -> u16 {
+/// Starts a tiny localhost Range-aware HTTP server with CORS enabled,
+/// pooled HTTP keep-alive connections for instant remote & local streaming,
+/// and a localhost OAuth loopback helper for Google Sign-In.
+pub fn start_audio_server(
+    registry: StreamRegistry,
+    agent: ureq::Agent,
+    auth_broker: AuthBroker,
+) -> u16 {
     let server = Server::http("127.0.0.1:0").expect("Failed to bind local audio server");
     let port = server
         .server_addr()
@@ -338,24 +504,91 @@ pub fn start_audio_server(registry: StreamRegistry, agent: ureq::Agent) -> u16 {
         for request in server.incoming_requests() {
             let reg = registry.clone();
             let ag = agent.clone();
-            thread::spawn(move || handle_request(request, reg, ag));
+            let auth = auth_broker.clone();
+            thread::spawn(move || handle_request(request, reg, ag, auth));
         }
     });
 
     port
 }
 
-fn handle_request(request: tiny_http::Request, registry: StreamRegistry, agent: ureq::Agent) {
+fn handle_request(
+    mut request: tiny_http::Request,
+    registry: StreamRegistry,
+    agent: ureq::Agent,
+    auth_broker: AuthBroker,
+) {
     let cors = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap();
 
     if request.method() == &Method::Options {
-        let resp = Response::empty(StatusCode(204)).with_header(cors);
+        let resp = Response::empty(StatusCode(204))
+            .with_header(cors)
+            .with_header(
+                Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET, POST, OPTIONS"[..])
+                    .unwrap(),
+            )
+            .with_header(
+                Header::from_bytes(
+                    &b"Access-Control-Allow-Headers"[..],
+                    &b"Content-Type, Range"[..],
+                )
+                .unwrap(),
+            );
         let _ = request.respond(resp);
         return;
     }
 
     let url = request.url().to_string();
-    if let Some(encoded_id) = url.split_once("/proxy?id=").map(|(_, q)| q) {
+
+    if request.method() == &Method::Get && (url == "/auth" || url.starts_with("/auth?")) {
+        let ct = Header::from_bytes(
+            &b"Content-Type"[..],
+            &b"text/html; charset=utf-8"[..],
+        )
+        .unwrap();
+        let resp = Response::from_string(GOOGLE_AUTH_HTML)
+            .with_status_code(StatusCode(200))
+            .with_header(ct)
+            .with_header(cors);
+        let _ = request.respond(resp);
+        return;
+    }
+
+    if request.method() == &Method::Post && url.starts_with("/auth/callback") {
+        let mut body = String::new();
+        let _ = request.as_reader().take(65_536).read_to_string(&mut body);
+        match serde_json::from_str::<AuthCallbackPayload>(&body) {
+            Ok(payload) => {
+                let res = if let Some(err_msg) = payload.error.filter(|e| !e.trim().is_empty()) {
+                    Err(err_msg)
+                } else if payload.id_token.is_none() && payload.access_token.is_none() {
+                    Err("Google Sign-In did not return a credential token".to_string())
+                } else {
+                    Ok(GoogleAuthTokens {
+                        id_token: payload.id_token,
+                        access_token: payload.access_token,
+                    })
+                };
+                complete_auth_session(&auth_broker, &payload.session, res);
+                let _ = request.respond(
+                    Response::from_string(r#"{"ok":true}"#)
+                        .with_status_code(StatusCode(200))
+                        .with_header(cors),
+                );
+            }
+            Err(_) => {
+                let _ = request.respond(
+                    Response::from_string(r#"{"ok":false}"#)
+                        .with_status_code(StatusCode(400))
+                        .with_header(cors),
+                );
+            }
+        }
+        return;
+    }
+
+    if let Some(raw_q) = url.split_once("/proxy?id=").map(|(_, q)| q) {
+        let encoded_id = raw_q.split('&').next().unwrap_or(raw_q);
         let Ok(source_id) = urlencoding::decode(encoded_id) else {
             let _ = request.respond(
                 Response::from_string("Bad id")
@@ -368,7 +601,8 @@ fn handle_request(request: tiny_http::Request, registry: StreamRegistry, agent: 
         return;
     }
 
-    if let Some(encoded_path) = url.split_once("/stream?path=").map(|(_, q)| q) {
+    if let Some(raw_q) = url.split_once("/stream?path=").map(|(_, q)| q) {
+        let encoded_path = raw_q.split('&').next().unwrap_or(raw_q);
         let Ok(decoded_path) = urlencoding::decode(encoded_path) else {
             let _ = request.respond(
                 Response::from_string("Bad path")
@@ -422,6 +656,15 @@ fn respond_ram_slice(
                 return;
             }
         }
+        let cr_val = format!("bytes */{total_len}");
+        let mut resp = Response::empty(StatusCode(416))
+            .with_header(cors)
+            .with_header(accept_ranges);
+        if let Ok(h) = Header::from_bytes(&b"Content-Range"[..], cr_val.as_bytes()) {
+            resp = resp.with_header(h);
+        }
+        let _ = request.respond(resp);
+        return;
     }
 
     let mut resp = Response::from_data(data.to_vec())
@@ -509,75 +752,121 @@ fn handle_proxy(
         .as_deref()
         .and_then(|r| build_bounded_range(r, known_total));
 
-    let make_req = |rng: Option<&str>| {
-        let mut req = agent.get(&entry.stream_url);
-        for (k, v) in &entry.http_headers {
-            let lower = k.to_ascii_lowercase();
-            if lower == "range" || lower == "host" || lower == "accept-encoding" {
+    let effective_range = bounded.as_deref().or(range_header.as_deref());
+
+    let mut last_status: u16 = 502;
+    for attempt in 0..3u8 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(160 * attempt as u64));
+        }
+        let call_agent = if attempt == 0 {
+            agent.clone()
+        } else {
+            create_agent()
+        };
+
+        let upstream_resp = match fetch_upstream_range(
+            &call_agent,
+            &entry.stream_url,
+            &entry.http_headers,
+            effective_range,
+        ) {
+            Ok(r) => r,
+            Err(ureq::Error::Status(416, _)) if bounded.is_some() => {
+                match fetch_upstream_range(
+                    &call_agent,
+                    &entry.stream_url,
+                    &entry.http_headers,
+                    range_header.as_deref(),
+                ) {
+                    Ok(r) => r,
+                    Err(ureq::Error::Status(code, _)) => {
+                        let _ = request.respond(Response::empty(StatusCode(code)).with_header(cors));
+                        return;
+                    }
+                    Err(_) => {
+                        last_status = 502;
+                        continue;
+                    }
+                }
+            }
+            Err(ureq::Error::Status(code, _)) if code < 500 => {
+                let _ = request.respond(Response::empty(StatusCode(code)).with_header(cors));
+                return;
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                last_status = code;
                 continue;
             }
-            req = req.set(k, v);
-        }
-        if let Some(r) = rng {
-            req = req.set("Range", r);
-        }
-        req.call()
-    };
-
-    let upstream_resp = match make_req(bounded.as_deref().or(range_header.as_deref())) {
-        Ok(r) => r,
-        Err(ureq::Error::Status(416, _)) if bounded.is_some() => {
-            match make_req(range_header.as_deref()) {
-                Ok(r) => r,
-                Err(ureq::Error::Status(code, _)) => {
-                    let _ = request.respond(Response::empty(StatusCode(code)).with_header(cors));
-                    return;
-                }
-                Err(_) => {
-                    let _ = request.respond(Response::empty(StatusCode(502)).with_header(cors));
-                    return;
-                }
+            Err(_) => {
+                last_status = 502;
+                continue;
             }
-        }
-        Err(ureq::Error::Status(code, _)) => {
-            let _ = request.respond(Response::empty(StatusCode(code)).with_header(cors));
-            return;
-        }
-        Err(_) => {
-            let _ = request.respond(Response::empty(StatusCode(502)).with_header(cors));
-            return;
-        }
-    };
+        };
 
-    let status = upstream_resp.status();
-    let content_len = upstream_resp
-        .header("Content-Length")
-        .and_then(|s| s.parse::<usize>().ok());
+        let status = upstream_resp.status();
+        let content_len = upstream_resp
+            .header("Content-Length")
+            .and_then(|s| s.parse::<usize>().ok());
+        let ct = upstream_resp
+            .header("Content-Type")
+            .map(|s| s.to_string())
+            .or_else(|| entry.content_type.clone())
+            .unwrap_or_else(|| "audio/mp4".to_string());
+        let cr_opt = upstream_resp.header("Content-Range").map(|s| s.to_string());
 
-    let mut headers = vec![cors];
-    let ct = upstream_resp
-        .header("Content-Type")
-        .map(|s| s.to_string())
-        .or(entry.content_type)
-        .unwrap_or_else(|| "audio/mp4".to_string());
-    if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()) {
-        headers.push(h);
-    }
-    if let Some(cr) = upstream_resp.header("Content-Range") {
-        if let Ok(h) = Header::from_bytes(&b"Content-Range"[..], cr.as_bytes()) {
+        let mut headers = vec![
+            Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
+        ];
+        if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ct.as_bytes()) {
             headers.push(h);
         }
-    }
-    if let Ok(h) = Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]) {
-        headers.push(h);
-    }
-    if let Ok(h) = Header::from_bytes(&b"Cache-Control"[..], &b"private, max-age=3600"[..]) {
-        headers.push(h);
+        if let Some(ref cr) = cr_opt {
+            if let Ok(h) = Header::from_bytes(&b"Content-Range"[..], cr.as_bytes()) {
+                headers.push(h);
+            }
+        }
+        if let Ok(h) = Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]) {
+            headers.push(h);
+        }
+        if let Ok(h) = Header::from_bytes(&b"Cache-Control"[..], &b"private, max-age=3600"[..]) {
+            headers.push(h);
+        }
+
+        // Buffer bounded chunks (<= 2 MB) completely into RAM before responding so WebView2
+        // NEVER receives a truncated mid-body TCP EOF that freezes HTMLMediaElement playback.
+        let should_buffer = content_len.map(|n| n <= (PROXY_CHUNK_BYTES as usize) * 2).unwrap_or(false);
+        if should_buffer {
+            let expected = content_len.unwrap_or(0);
+            let mut body = Vec::with_capacity(expected);
+            let read_ok = upstream_resp
+                .into_reader()
+                .take((PROXY_CHUNK_BYTES * 2) + 1)
+                .read_to_end(&mut body)
+                .is_ok();
+            if !read_ok || body.len() < expected {
+                last_status = 502;
+                continue;
+            }
+            let body_len = body.len();
+            let resp = Response::new(
+                StatusCode(status),
+                headers,
+                std::io::Cursor::new(body),
+                Some(body_len),
+                None,
+            );
+            let _ = request.respond(resp);
+            return;
+        }
+
+        let reader = upstream_resp.into_reader();
+        let resp = Response::new(StatusCode(status), headers, reader, content_len, None);
+        let _ = request.respond(resp);
+        return;
     }
 
-    let reader = upstream_resp.into_reader();
-    let resp = Response::new(StatusCode(status), headers, reader, content_len, None);
-    let _ = request.respond(resp);
+    let _ = request.respond(Response::empty(StatusCode(last_status)).with_header(cors));
 }
 
 fn handle_local_file(request: tiny_http::Request, path: &Path, cors: Header) {
@@ -676,3 +965,147 @@ fn mime_for_path(path: &Path) -> &'static str {
         _ => "application/octet-stream",
     }
 }
+
+const GOOGLE_AUTH_HTML: &str = r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sign in to GlassWave</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: #ffffff;
+      background:
+        radial-gradient(circle at 20% 20%, rgba(29, 185, 84, 0.28), transparent 48%),
+        radial-gradient(circle at 82% 76%, rgba(56, 189, 248, 0.22), transparent 52%),
+        #090b10;
+    }
+    .card {
+      width: min(420px, 92vw);
+      padding: 32px 28px;
+      border-radius: 18px;
+      background: rgba(16, 20, 28, 0.86);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+      text-align: center;
+    }
+    .brand {
+      font-size: 1.45rem;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      margin: 0 0 8px;
+    }
+    .sub {
+      margin: 0 0 24px;
+      font-size: 0.92rem;
+      line-height: 1.5;
+      color: #a7b0be;
+    }
+    .btn {
+      width: 100%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 12px 18px;
+      border-radius: 999px;
+      border: none;
+      background: #ffffff;
+      color: #111318;
+      font-size: 0.95rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: transform 0.14s ease, opacity 0.14s ease;
+    }
+    .btn:hover:not(:disabled) { transform: translateY(-1px); }
+    .btn:disabled { opacity: 0.6; cursor: default; }
+    .status {
+      margin-top: 18px;
+      font-size: 0.86rem;
+      line-height: 1.5;
+      color: #a7b0be;
+      min-height: 22px;
+    }
+    .status.ok { color: #34d399; font-weight: 600; }
+    .status.err { color: #f87171; }
+    code {
+      background: rgba(255, 255, 255, 0.1);
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-size: 0.82rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1 class="brand">GlassWave Cloud Sync</h1>
+    <p class="sub">Sign in with your Google account to sync playlists and recently played songs live between GlassWave Desktop and GlassWave Web.</p>
+    <button id="signInBtn" class="btn">
+      <svg viewBox="0 0 24 24" width="18" height="18"><path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.55-.2-2.27H12v4.3h6.45a5.52 5.52 0 0 1-2.39 3.62v3h3.87c2.26-2.08 3.56-5.15 3.56-8.65z"/><path fill="#34A853" d="M12 24c3.24 0 5.95-1.07 7.93-2.9l-3.87-3c-1.07.72-2.45 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.28v3.09A12 12 0 0 0 12 24z"/><path fill="#FBBC05" d="M5.28 14.3A7.2 7.2 0 0 1 4.9 12c0-.8.14-1.57.38-2.3V6.61H1.28A12 12 0 0 0 0 12c0 1.94.46 3.77 1.28 5.39l4-3.09z"/><path fill="#EA4335" d="M12 4.75c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.28 6.61l4 3.09c.95-2.84 3.6-4.95 6.72-4.95z"/></svg>
+      <span>Continue with Google</span>
+    </button>
+    <div id="status" class="status"></div>
+  </div>
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.1/firebase-app.js";
+    import { getAuth, GoogleAuthProvider, signInWithPopup } from "https://www.gstatic.com/firebasejs/11.0.1/firebase-auth.js";
+
+    const firebaseConfig = {
+      projectId: "gen-lang-client-0791920996",
+      appId: "1:744714275796:web:b90394458209327e25e441",
+      apiKey: "AIzaSyB5Uoi7yuGytU9plkrijRVLXrEIDawmkB4",
+      authDomain: "gen-lang-client-0791920996.firebaseapp.com",
+      storageBucket: "gen-lang-client-0791920996.firebasestorage.app",
+      messagingSenderId: "744714275796"
+    };
+
+    const session = new URLSearchParams(window.location.search).get("session") || "";
+    const btn = document.getElementById("signInBtn");
+    const statusEl = document.getElementById("status");
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      statusEl.className = "status";
+      statusEl.textContent = "Opening Google Sign-In...";
+      try {
+        const provider = new GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: "select_account" });
+        const result = await signInWithPopup(auth, provider);
+        const cred = GoogleAuthProvider.credentialFromResult(result);
+        const resp = await fetch("/auth/callback", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            session,
+            idToken: cred?.idToken || null,
+            accessToken: cred?.accessToken || null
+          })
+        });
+        if (!resp.ok) throw new Error("Failed to send credentials back to GlassWave.");
+        statusEl.className = "status ok";
+        statusEl.textContent = "Signed in! You can close this tab and return to GlassWave.";
+        setTimeout(() => { try { window.close(); } catch {} }, 1200);
+      } catch (err) {
+        btn.disabled = false;
+        statusEl.className = "status err";
+        if (err?.code === "auth/unauthorized-domain") {
+          statusEl.innerHTML = "Add <code>localhost</code> in Firebase Console → Authentication → Settings → Authorized domains, then try again.";
+        } else if (err?.code === "auth/popup-closed-by-user") {
+          statusEl.textContent = "Sign-in popup was closed. Click the button to try again.";
+        } else {
+          statusEl.textContent = err?.message || String(err);
+        }
+      }
+    });
+  </script>
+</body>
+</html>
+"##;

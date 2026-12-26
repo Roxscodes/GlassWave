@@ -12,7 +12,7 @@ Stream tracks from **YouTube**, **SoundCloud**, and **Bandcamp**, or play your o
 - **Frosted-Glass UI & Full-Window Focus Mode:** Native Windows Acrylic glass with dynamic album-art ambient glow and a 70%-blurred live background music video for YouTube tracks. Click the **Now Playing** area in the bottom-left corner to expand into a full-window stage with large artwork, lyrics, and auto-hiding edge panels.
 - **Interactive Liquid-Wave Timeline:** A live audio wave visualizer that also works as your seek bar. Click or drag anywhere on the wave for instant fast-forward and rewind (active tracks buffer in RAM for lag-free scrubbing). Double-click the wave to switch between **Prism** (cyan/violet) and **Emerald** (mint/cyan) color themes.
 - **Smooth Synced Lyrics:** Automatic time-synced lyrics powered by [LRCLIB](https://lrclib.net/) with smooth 60fps scrolling. Click any lyric line to jump straight to that moment in the song.
-- **Playlists, Queue & History:** Create custom playlists, queue up tracks, shuffle, and repeat — everything is stored privately on your PC with no login required.
+- **Real-Time Cloud Sync + Offline Guest Mode:** Sign in with **Google** at the bottom of the sidebar to sync playlists, renames, track lists, and recently played songs live with GlassWave Web — or stay signed out to keep everything locally in SQLite.
 - **Zero Manual Setup:** Automatically downloads its audio engine (`yt-dlp.exe`) in the background on first launch. No terminal commands or `PATH` setup needed.
 
 ---
