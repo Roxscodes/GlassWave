@@ -403,6 +403,14 @@ object CloudSyncRepository {
         }
     }
 
+    fun completeAuthFromDeepLink(uri: Uri) {
+        val idToken = uri.getQueryParameter("idToken")?.takeIf { it.isNotBlank() && it != "null" }
+        val accessToken = uri.getQueryParameter("accessToken")?.takeIf { it.isNotBlank() && it != "null" }
+        if (idToken != null || accessToken != null) {
+            authServer?.completeFromDeepLink(idToken, accessToken)
+        }
+    }
+
     fun signOut() {
         stopListeners()
         auth.signOut()
@@ -417,7 +425,7 @@ private class LocalAuthServer {
 
     fun start(sessionId: String): Int {
         expectedSession = sessionId
-        val ss = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val ss = ServerSocket(0)
         serverSocket = ss
         executor.execute {
             while (!ss.isClosed) {
@@ -433,6 +441,12 @@ private class LocalAuthServer {
     }
 
     suspend fun awaitTokens(): Pair<String?, String?> = deferred.await()
+
+    fun completeFromDeepLink(idToken: String?, accessToken: String?) {
+        if (!deferred.isCompleted) {
+            deferred.complete(idToken to accessToken)
+        }
+    }
 
     fun close() {
         if (!deferred.isCompleted) {
@@ -564,15 +578,20 @@ private class LocalAuthServer {
         provider.setCustomParameters({ prompt: "select_account" });
         const result = await signInWithPopup(auth, provider);
         const cred = GoogleAuthProvider.credentialFromResult(result);
-        const resp = await fetch("/auth/callback", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ session, idToken: cred?.idToken || null, accessToken: cred?.accessToken || null })
-        });
-        if (!resp.ok) throw new Error("Callback failed");
+        const idToken = cred?.idToken || "";
+        const accessToken = cred?.accessToken || "";
+        // Best-effort localhost POST (never blocks or throws Failed to fetch)
+        try {
+          fetch("/auth/callback", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ session, idToken: idToken || null, accessToken: accessToken || null })
+          }).catch(() => {});
+        } catch {}
         statusEl.className = "status ok";
         statusEl.textContent = "Signed in! Returning to GlassWave...";
-        setTimeout(() => { window.location.href = "glasswave://auth-done"; }, 250);
+        const qs = new URLSearchParams({ session, idToken, accessToken }).toString();
+        window.location.href = "glasswave://auth-done?" + qs;
       } catch (err) {
         btn.disabled = false;
         statusEl.className = "status err";

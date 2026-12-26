@@ -334,6 +334,8 @@ class GlassWavePlaybackService : MediaSessionService() {
                 positionMs = resumeFromMs,
                 durationMs = if (fallbackDurMs > 0L) fallbackDurMs else 0L,
                 lyrics = if (resumeFromMs > 0L) it.lyrics else emptyList(),
+                videoUrl = if (resumeFromMs > 0L) it.videoUrl else null,
+                videoHeaders = if (resumeFromMs > 0L) it.videoHeaders else emptyMap(),
                 errorMessage = null,
             )
         }
@@ -352,6 +354,15 @@ class GlassWavePlaybackService : MediaSessionService() {
             try {
                 val resolved = getOrResolveStream(track)
                 StreamHeaderStore.put(resolved.streamUrl, resolved.headers)
+                if (resolved.videoUrl != null) {
+                    StreamHeaderStore.put(resolved.videoUrl, resolved.videoHeaders)
+                }
+                PlaybackEngine.updateState {
+                    it.copy(
+                        videoUrl = resolved.videoUrl,
+                        videoHeaders = resolved.videoHeaders,
+                    )
+                }
 
                 val metaBuilder = MediaMetadata.Builder()
                     .setTitle(track.title)

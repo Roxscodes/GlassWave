@@ -2,6 +2,7 @@ package com.glasswave.player
 
 import android.Manifest
 import android.content.ComponentName
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -26,6 +27,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         CloudSyncRepository.init()
+        intent?.data?.takeIf { it.scheme == "glasswave" }?.let {
+            CloudSyncRepository.completeAuthFromDeepLink(it)
+        }
 
         if (Build.VERSION.SDK_INT >= 33) {
             val granted = ContextCompat.checkSelfPermission(
@@ -47,6 +51,14 @@ class MainActivity : ComponentActivity() {
                     onMinimizeToBackground = { moveTaskToBack(true) }
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.data?.takeIf { it.scheme == "glasswave" }?.let {
+            CloudSyncRepository.completeAuthFromDeepLink(it)
         }
     }
 

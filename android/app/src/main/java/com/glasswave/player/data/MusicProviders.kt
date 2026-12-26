@@ -447,28 +447,49 @@ object MusicProviders {
             var bestMime: String? = null
             var bestLen: Long? = null
 
+            var bestVideoScore = -1
+            var bestVideoUrl: String? = null
+
             for (fmt in allFormats) {
                 val rawUrl = fmt.optString("url").takeIf { it.startsWith("http") } ?: continue
                 val mimeRaw = fmt.optString("mimeType").lowercase()
                 val baseMime = mimeRaw.substringBefore(";").trim()
-                if (!baseMime.startsWith("audio/")) continue
 
-                val bitrate = fmt.optLong("bitrate", fmt.optLong("averageBitrate", 0L))
-                val isOriginal = fmt.optJSONObject("audioTrack")?.optBoolean("audioIsDefault", true) ?: true
-                val isDrc = fmt.optString("audioQuality").contains("drc", ignoreCase = true)
+                if (baseMime.startsWith("audio/")) {
+                    val bitrate = fmt.optLong("bitrate", fmt.optLong("averageBitrate", 0L))
+                    val isOriginal = fmt.optJSONObject("audioTrack")?.optBoolean("audioIsDefault", true) ?: true
+                    val isDrc = fmt.optString("audioQuality").contains("drc", ignoreCase = true)
 
-                var score = bitrate
-                if (isOriginal) score += 10_000_000L
-                if (!isDrc) score += 1_000_000L
-                if (baseMime == "audio/mp4") score += 500_000L
-                else if (baseMime == "audio/webm") score += 450_000L
+                    var score = bitrate
+                    if (isOriginal) score += 10_000_000L
+                    if (!isDrc) score += 1_000_000L
+                    if (baseMime == "audio/mp4") score += 500_000L
+                    else if (baseMime == "audio/webm") score += 450_000L
 
-                if (score > bestScore) {
-                    bestScore = score
-                    bestUrl = appendCpn(rawUrl, cpn)
-                    bestMime = baseMime
-                    bestLen = fmt.optString("contentLength").toLongOrNull()
-                        ?: fmt.optLong("contentLength").takeIf { it > 0L }
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestUrl = appendCpn(rawUrl, cpn)
+                        bestMime = baseMime
+                        bestLen = fmt.optString("contentLength").toLongOrNull()
+                            ?: fmt.optLong("contentLength").takeIf { it > 0L }
+                    }
+                } else if (baseMime.startsWith("video/")) {
+                    val height = fmt.optInt("height", 0)
+                    var vScore = when (height) {
+                        in 220..380 -> 130
+                        in 140..219 -> 105
+                        in 381..480 -> 82
+                        in 481..720 -> 40
+                        else -> 10
+                    }
+                    if (baseMime == "video/mp4" && mimeRaw.contains("avc1")) vScore += 45
+                    else if (baseMime == "video/mp4") vScore += 20
+                    else if (baseMime == "video/webm" && mimeRaw.contains("vp9")) vScore += 15
+
+                    if (vScore > bestVideoScore) {
+                        bestVideoScore = vScore
+                        bestVideoUrl = appendCpn(rawUrl, cpn)
+                    }
                 }
             }
 
@@ -490,6 +511,8 @@ object MusicProviders {
                 streamUrl = url,
                 contentType = bestMime,
                 headers = mapOf("User-Agent" to client.userAgent),
+                videoUrl = bestVideoUrl,
+                videoHeaders = if (bestVideoUrl != null) mapOf("User-Agent" to client.userAgent) else emptyMap(),
             )
             if (probeStreamFullAccess(url, client.userAgent, bestLen)) {
                 return resolved

@@ -31,6 +31,8 @@ data class ResolvedStream(
     val streamUrl: String,
     val contentType: String?,
     val headers: Map<String, String>,
+    val videoUrl: String? = null,
+    val videoHeaders: Map<String, String> = emptyMap(),
 )
 
 data class CloudUser(
@@ -50,6 +52,8 @@ data class PlaybackSnapshot(
     val shuffle: Boolean = false,
     val repeat: Boolean = false,
     val lyrics: List<LyricLine> = emptyList(),
+    val videoUrl: String? = null,
+    val videoHeaders: Map<String, String> = emptyMap(),
     val errorMessage: String? = null,
 ) {
     val currentTrack: Track?

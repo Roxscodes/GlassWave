@@ -1,11 +1,33 @@
 package com.glasswave.player.ui.screens
 
+import android.graphics.RenderEffect
+import android.graphics.Shader
+import android.os.Build
+import android.view.TextureView
 import androidx.activity.compose.BackHandler
+import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import kotlinx.coroutines.delay
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -158,6 +180,25 @@ fun GlassWaveRootScreen(onMinimizeToBackground: () -> Unit) {
             snackbarHostState.showSnackbar(msg)
             PlaybackEngine.clearError()
         }
+    }
+
+    // Live search as you type (340ms debounce, matching Windows GlassWave)
+    LaunchedEffect(searchQuery, searchPlatform) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) {
+            searchResults = emptyList()
+            isSearching = false
+            return@LaunchedEffect
+        }
+        if (q.length < 2) return@LaunchedEffect
+        delay(340L)
+        selectedPlaylist = null
+        CloudSyncRepository.subscribePlaylistTracks(null)
+        activeView = MainView.Search
+        isSearching = true
+        searchResults = runCatching { MusicProviders.search(q, searchPlatform) }
+            .getOrDefault(emptyList())
+        isSearching = false
     }
 
     BackHandler {
@@ -831,7 +872,7 @@ private fun HomePane(
     ) {
         if (playlists.isNotEmpty()) {
             item {
-                Text("Your Playlists", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("Your Playlists", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(10.dp))
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     items(playlists, key = { it.id }) { pl ->
@@ -846,7 +887,7 @@ private fun HomePane(
                         ) {
                             PlaylistThumb(pl.coverUrl, 114.dp)
                             Spacer(Modifier.height(8.dp))
-                            Text(pl.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(pl.name, color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text("${pl.trackCount} tracks", fontSize = 11.sp, color = TextMuted)
                         }
                     }
@@ -856,7 +897,7 @@ private fun HomePane(
 
         if (recents.isNotEmpty()) {
             item {
-                Text("Recently Played", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("Recently Played", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
             }
             itemsIndexed(recents, key = { _, t -> t.sourceId }) { idx, track ->
                 TrackListRow(
@@ -959,6 +1000,7 @@ private fun PlaylistDetailScreen(
             }
             Text(
                 playlist.name,
+                color = TextPrimary,
                 fontSize = 19.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
@@ -1049,6 +1091,7 @@ private fun GlassPlayerBar(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         track?.title ?: "Nothing playing",
+                        color = TextPrimary,
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp,
                         maxLines = 1,
@@ -1151,6 +1194,15 @@ private fun FocusModeScreen(
     ) {
         AmbientBackdrop(artworkUrl = track?.thumbnailUrl)
 
+        if (!playback.videoUrl.isNullOrBlank()) {
+            FocusBackgroundVideo(
+                videoUrl = playback.videoUrl,
+                headers = playback.videoHeaders,
+                isPlaying = playback.isPlaying,
+                positionMs = playback.positionMs,
+            )
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -1187,6 +1239,7 @@ private fun FocusModeScreen(
 
             Text(
                 track?.title ?: "Nothing playing",
+                color = TextPrimary,
                 fontSize = 20.sp,
                 fontWeight = FontWeight.ExtraBold,
                 maxLines = 1,
@@ -1237,18 +1290,43 @@ private fun FocusModeScreen(
                     ) {
                         itemsIndexed(lyrics) { idx, line ->
                             val isActive = idx == activeLyricIdx
+                            val isNear = activeLyricIdx >= 0 && abs(idx - activeLyricIdx) == 1
+                            val scale by animateFloatAsState(
+                                targetValue = if (isActive) 1.07f else if (isNear) 0.98f else 0.93f,
+                                animationSpec = spring(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = Spring.StiffnessMediumLow,
+                                ),
+                                label = "lyricScale",
+                            )
+                            val alpha by animateFloatAsState(
+                                targetValue = if (isActive) 1.0f else if (isNear) 0.62f else 0.36f,
+                                animationSpec = tween(durationMillis = 280),
+                                label = "lyricAlpha",
+                            )
+                            val textColor by animateColorAsState(
+                                targetValue = if (isActive) Color.White else Color(0xD8E2E8F0),
+                                animationSpec = tween(durationMillis = 260),
+                                label = "lyricColor",
+                            )
                             Text(
                                 text = line.text,
-                                color = if (isActive) Color.White else Color(0x66FFFFFF),
-                                fontSize = if (isActive) 20.sp else 16.sp,
-                                fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Medium,
+                                color = textColor,
+                                fontSize = 19.sp,
+                                lineHeight = 26.sp,
+                                fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.SemiBold,
                                 textAlign = TextAlign.Center,
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .graphicsLayer {
+                                        scaleX = scale
+                                        scaleY = scale
+                                        this.alpha = alpha
+                                    }
                                     .clickable(enabled = line.timeSecs != null) {
                                         line.timeSecs?.let { PlaybackEngine.seekTo((it * 1000f).toLong()) }
                                     }
-                                    .padding(vertical = 2.dp),
+                                    .padding(vertical = 4.dp),
                             )
                         }
                     }
@@ -1402,5 +1480,94 @@ private fun PlaylistThumb(url: String?, size: androidx.compose.ui.unit.Dp) {
         } else {
             Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = TextMuted)
         }
+    }
+}
+
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun FocusBackgroundVideo(
+    videoUrl: String,
+    headers: Map<String, String>,
+    isPlaying: Boolean,
+    positionMs: Long,
+) {
+    val context = LocalContext.current
+
+    val videoPlayer = remember(videoUrl) {
+        val client = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .addInterceptor { chain ->
+                val b = chain.request().newBuilder()
+                headers.forEach { (k, v) -> b.header(k, v) }
+                chain.proceed(b.build())
+            }
+            .build()
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(OkHttpDataSource.Factory(client)))
+            .build().apply {
+                volume = 0f
+                repeatMode = Player.REPEAT_MODE_ONE
+                setMediaItem(MediaItem.fromUri(videoUrl))
+                prepare()
+            }
+    }
+
+    DisposableEffect(videoPlayer) {
+        onDispose {
+            videoPlayer.release()
+        }
+    }
+
+    LaunchedEffect(videoPlayer, isPlaying) {
+        if (isPlaying) videoPlayer.play() else videoPlayer.pause()
+    }
+
+    LaunchedEffect(videoPlayer, positionMs / 2000L) {
+        val drift = abs(videoPlayer.currentPosition - positionMs)
+        if (drift > 2800L && videoPlayer.duration > 0L) {
+            videoPlayer.seekTo(positionMs.coerceIn(0L, videoPlayer.duration))
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        AndroidView(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = 1.18f
+                    scaleY = 1.18f
+                    alpha = 0.72f
+                },
+            factory = { ctx ->
+                TextureView(ctx).apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        setRenderEffect(
+                            RenderEffect.createBlurEffect(48f, 48f, Shader.TileMode.CLAMP)
+                        )
+                    }
+                    videoPlayer.setVideoTextureView(this)
+                }
+            },
+            update = { tv ->
+                videoPlayer.setVideoTextureView(tv)
+            },
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            Color(0x66080A0F),
+                            Color(0x88080A0F),
+                            Color(0xBB080A0F),
+                        )
+                    )
+                )
+        )
     }
 }
