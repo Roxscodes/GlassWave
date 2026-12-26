@@ -67,8 +67,14 @@ impl Read for ProgressiveReader {
                 return Ok(to_copy);
             }
 
-            if st.done || st.failed {
+            if st.done {
                 return Ok(0);
+            }
+            if st.failed {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "upstream stream failed",
+                ));
             }
 
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {

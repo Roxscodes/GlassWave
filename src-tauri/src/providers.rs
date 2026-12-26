@@ -882,37 +882,40 @@ fn append_cpn(url: &str, cpn: &str) -> String {
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
-fn fetch_innertube_player(video_id: &str) -> Result<(serde_json::Value, String, String), String> {
-    let cpn = generate_cpn();
-    let clients: [(&str, serde_json::Value, &str); 3] = [
+fn innertube_clients(video_id: &str, cpn: &str) -> Vec<(&'static str, &'static str, serde_json::Value, &'static str)> {
+    vec![
         (
-            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            "ANDROID_2AMB",
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
             serde_json::json!({
                 "videoId": video_id,
                 "cpn": cpn,
+                "params": "2AMB",
                 "contentCheckOk": true,
                 "racyCheckOk": true,
                 "context": {
                     "client": {
-                        "clientName": "ANDROID_VR",
-                        "clientVersion": "1.60.19",
-                        "deviceMake": "Oculus",
-                        "deviceModel": "Quest 3",
+                        "clientName": "ANDROID",
+                        "clientVersion": "20.10.38",
+                        "deviceMake": "Google",
+                        "deviceModel": "Pixel 9",
                         "osName": "Android",
-                        "osVersion": "12L",
-                        "androidSdkVersion": 32,
+                        "osVersion": "15",
+                        "androidSdkVersion": 35,
                         "hl": "en",
                         "gl": "US"
                     }
                 }
             }),
-            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            "com.google.android.youtube/20.10.38 (Linux; U; Android 15; en_US; Pixel 9 Build/AP4A.250205.002) gzip",
         ),
         (
+            "IOS_2AMB",
             "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
             serde_json::json!({
                 "videoId": video_id,
                 "cpn": cpn,
+                "params": "2AMB",
                 "contentCheckOk": true,
                 "racyCheckOk": true,
                 "context": {
@@ -931,6 +934,7 @@ fn fetch_innertube_player(video_id: &str) -> Result<(serde_json::Value, String, 
             "com.google.ios.youtube/21.03.2 (iPhone16,2; U; CPU iOS 18_7_2 like Mac OS X;)",
         ),
         (
+            "VISIONOS",
             "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
             serde_json::json!({
                 "videoId": video_id,
@@ -948,62 +952,82 @@ fn fetch_innertube_player(video_id: &str) -> Result<(serde_json::Value, String, 
                     }
                 }
             }),
-            "com.google.ios.youtube/21.03.2 (RealityDevice14,1; U; CPU visionOS 2_0 like Mac OS X;)",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
         ),
-    ];
+        (
+            "ANDROID_DEFAULT",
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
+            serde_json::json!({
+                "videoId": video_id,
+                "cpn": cpn,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID",
+                        "clientVersion": "20.10.38",
+                        "deviceMake": "Google",
+                        "deviceModel": "Pixel 9",
+                        "osName": "Android",
+                        "osVersion": "15",
+                        "androidSdkVersion": 35,
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                }
+            }),
+            "com.google.android.youtube/20.10.38 (Linux; U; Android 15; en_US; Pixel 9 Build/AP4A.250205.002) gzip",
+        ),
+    ]
+}
 
-    let mut errors: Vec<String> = Vec::new();
-    for (endpoint, body, ua) in clients {
-        let resp = ureq::post(endpoint)
-            .set("User-Agent", ua)
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/json")
-            .send_json(body);
+/// Probes 2 bytes near the tail of a `googlevideo.com` URL to verify YouTube is NOT enforcing
+/// a ~60s / ~1 MB HTTP 403 cutoff on this client's stream.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn probe_stream_full_access(url: &str, ua: &str, content_len: Option<u64>) -> bool {
+    let probe_start = match content_len {
+        Some(len) if len > 4096 => len - 2048,
+        Some(_) => 0,
+        None => 1_200_000,
+    };
+    let probe_end = probe_start + 1;
+    let range_hdr = format!("bytes={probe_start}-{probe_end}");
 
-        let Ok(r) = resp else {
-            errors.push("network error".to_string());
-            continue;
-        };
-        let Ok(json) = r.into_json::<serde_json::Value>() else {
-            errors.push("invalid json".to_string());
-            continue;
-        };
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(5))
+        .timeout_read(std::time::Duration::from_secs(5))
+        .build();
 
-        let status = json
-            .pointer("/playabilityStatus/status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let has_formats = json
-            .pointer("/streamingData/adaptiveFormats")
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().any(|f| f.get("url").and_then(|u| u.as_str()).is_some()))
-            .unwrap_or(false)
-            || json
-                .pointer("/streamingData/formats")
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().any(|f| f.get("url").and_then(|u| u.as_str()).is_some()))
-                .unwrap_or(false);
-
-        if status == "OK" && has_formats {
-            return Ok((json, cpn, ua.to_string()));
+    match agent
+        .get(url)
+        .set("User-Agent", ua)
+        .set("Range", &range_hdr)
+        .call()
+    {
+        Ok(resp) => {
+            let st = resp.status();
+            st == 206 || st == 200
         }
-        let reason = json
-            .pointer("/playabilityStatus/reason")
-            .and_then(|v| v.as_str())
-            .unwrap_or(status);
-        errors.push(reason.to_string());
+        Err(ureq::Error::Status(416, _)) => {
+            // Stream shorter than 1.2 MB — verify byte 0 works
+            agent
+                .get(url)
+                .set("User-Agent", ua)
+                .set("Range", "bytes=0-1")
+                .call()
+                .map(|r| r.status() == 206 || r.status() == 200)
+                .unwrap_or(false)
+        }
+        Err(ureq::Error::Status(403, _)) => false,
+        Err(_) => false,
     }
-
-    Err(format!(
-        "Could not resolve YouTube stream on mobile ({})",
-        errors.join("; ")
-    ))
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
-fn resolve_youtube_mobile(video_id: &str) -> Result<ResolvedAudio, String> {
-    let (json, cpn, ua) = fetch_innertube_player(video_id)?;
-
+fn extract_formats_from_player(
+    json: &serde_json::Value,
+    cpn: &str,
+) -> Option<((String, String, Option<u64>), Option<(String, String, Option<u64>)>)> {
     let mut all_formats: Vec<&serde_json::Value> = Vec::new();
     if let Some(arr) = json.pointer("/streamingData/adaptiveFormats").and_then(|v| v.as_array()) {
         all_formats.extend(arr.iter());
@@ -1013,9 +1037,9 @@ fn resolve_youtube_mobile(video_id: &str) -> Result<ResolvedAudio, String> {
     }
 
     let mut best_audio_score: i64 = -1;
-    let mut best_audio: Option<(String, String)> = None;
+    let mut best_audio: Option<(String, String, Option<u64>)> = None;
     let mut best_video_score: i32 = -1;
-    let mut best_video: Option<(String, String)> = None;
+    let mut best_video: Option<(String, String, Option<u64>)> = None;
 
     for fmt in all_formats {
         let Some(raw_url) = fmt.get("url").and_then(|v| v.as_str()) else {
@@ -1030,6 +1054,9 @@ fn resolve_youtube_mobile(video_id: &str) -> Result<ResolvedAudio, String> {
             .unwrap_or("")
             .to_ascii_lowercase();
         let base_mime = mime_raw.split(';').next().unwrap_or("").trim().to_string();
+        let clen = fmt
+            .get("contentLength")
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()));
 
         if base_mime.starts_with("audio/") {
             let bitrate = fmt
@@ -1061,7 +1088,7 @@ fn resolve_youtube_mobile(video_id: &str) -> Result<ResolvedAudio, String> {
             }
             if score > best_audio_score {
                 best_audio_score = score;
-                best_audio = Some((append_cpn(raw_url, &cpn), base_mime));
+                best_audio = Some((append_cpn(raw_url, cpn), base_mime, clen));
             }
         } else if base_mime.starts_with("video/") {
             let height = fmt
@@ -1085,7 +1112,7 @@ fn resolve_youtube_mobile(video_id: &str) -> Result<ResolvedAudio, String> {
             }
             if vscore > best_video_score {
                 best_video_score = vscore;
-                best_video = Some((append_cpn(raw_url, &cpn), base_mime));
+                best_video = Some((append_cpn(raw_url, cpn), base_mime, clen));
             }
         }
     }
@@ -1094,35 +1121,147 @@ fn resolve_youtube_mobile(video_id: &str) -> Result<ResolvedAudio, String> {
         if let Some(arr) = json.pointer("/streamingData/formats").and_then(|v| v.as_array()) {
             for fmt in arr {
                 if let Some(raw_url) = fmt.get("url").and_then(|v| v.as_str()) {
-                    best_audio = Some((append_cpn(raw_url, &cpn), "video/mp4".to_string()));
+                    let clen = fmt
+                        .get("contentLength")
+                        .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()));
+                    best_audio = Some((append_cpn(raw_url, cpn), "video/mp4".to_string(), clen));
                     break;
                 }
             }
         }
     }
 
-    let (stream_url, content_type) =
-        best_audio.ok_or_else(|| "No playable audio format returned by YouTube".to_string())?;
+    best_audio.map(|a| (a, best_video))
+}
 
-    let mut headers = HashMap::new();
-    headers.insert("User-Agent".to_string(), ua.clone());
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn fetch_innertube_player(video_id: &str) -> Result<(serde_json::Value, String, String), String> {
+    let cpn = generate_cpn();
+    let mut errors: Vec<String> = Vec::new();
 
-    let video = best_video.map(|(vurl, vmime)| {
-        let mut vhdr = HashMap::new();
-        vhdr.insert("User-Agent".to_string(), ua);
-        ResolvedVideo {
-            stream_url: vurl,
-            content_type: Some(vmime),
-            http_headers: vhdr,
+    for (name, endpoint, body, ua) in innertube_clients(video_id, &cpn) {
+        let resp = ureq::post(endpoint)
+            .set("User-Agent", ua)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json")
+            .send_json(body);
+
+        let Ok(r) = resp else {
+            errors.push(format!("{name}: network error"));
+            continue;
+        };
+        let Ok(json) = r.into_json::<serde_json::Value>() else {
+            errors.push(format!("{name}: invalid json"));
+            continue;
+        };
+
+        let status = json
+            .pointer("/playabilityStatus/status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if status == "OK" && extract_formats_from_player(&json, &cpn).is_some() {
+            return Ok((json, cpn, ua.to_string()));
         }
-    });
+        let reason = json
+            .pointer("/playabilityStatus/reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or(status);
+        errors.push(format!("{name}: {reason}"));
+    }
 
-    Ok(ResolvedAudio {
-        stream_url,
-        content_type: Some(content_type),
-        http_headers: headers,
-        video,
-    })
+    Err(format!(
+        "Could not resolve YouTube stream on mobile ({})",
+        errors.join("; ")
+    ))
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn resolve_youtube_mobile(video_id: &str) -> Result<ResolvedAudio, String> {
+    let cpn = generate_cpn();
+    let mut errors: Vec<String> = Vec::new();
+    let mut unverified_fallback: Option<ResolvedAudio> = None;
+
+    for (name, endpoint, body, ua) in innertube_clients(video_id, &cpn) {
+        let resp = ureq::post(endpoint)
+            .set("User-Agent", ua)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json")
+            .send_json(body);
+
+        let Ok(r) = resp else {
+            errors.push(format!("{name}: network"));
+            continue;
+        };
+        let Ok(json) = r.into_json::<serde_json::Value>() else {
+            errors.push(format!("{name}: json"));
+            continue;
+        };
+
+        let status = json
+            .pointer("/playabilityStatus/status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if status != "OK" {
+            let reason = json
+                .pointer("/playabilityStatus/reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or(status);
+            errors.push(format!("{name}: {reason}"));
+            continue;
+        }
+
+        let Some(((audio_url, audio_mime, audio_len), video_opt)) =
+            extract_formats_from_player(&json, &cpn)
+        else {
+            errors.push(format!("{name}: no formats"));
+            continue;
+        };
+
+        let mut audio_headers = HashMap::new();
+        audio_headers.insert("User-Agent".to_string(), ua.to_string());
+
+        // Verify tail-byte access to reject clients hit by YouTube's ~60s 403 cutoff
+        if probe_stream_full_access(&audio_url, ua, audio_len) {
+            let video = video_opt.and_then(|(vurl, vmime, vlen)| {
+                if probe_stream_full_access(&vurl, ua, vlen) {
+                    let mut vhdr = HashMap::new();
+                    vhdr.insert("User-Agent".to_string(), ua.to_string());
+                    Some(ResolvedVideo {
+                        stream_url: vurl,
+                        content_type: Some(vmime),
+                        http_headers: vhdr,
+                    })
+                } else {
+                    None
+                }
+            });
+            return Ok(ResolvedAudio {
+                stream_url: audio_url,
+                content_type: Some(audio_mime),
+                http_headers: audio_headers,
+                video,
+            });
+        }
+
+        errors.push(format!("{name}: tail-403"));
+        if unverified_fallback.is_none() {
+            unverified_fallback = Some(ResolvedAudio {
+                stream_url: audio_url,
+                content_type: Some(audio_mime),
+                http_headers: audio_headers,
+                video: None,
+            });
+        }
+    }
+
+    if let Some(fallback) = unverified_fallback {
+        return Ok(fallback);
+    }
+
+    Err(format!(
+        "Could not resolve YouTube stream on mobile ({})",
+        errors.join("; ")
+    ))
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
