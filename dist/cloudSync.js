@@ -517,8 +517,44 @@ async function signInWithGoogle(onAuthUrl = null) {
         tokens.id_token || null,
         tokens.access_token || null
       );
-      const res = await signInWithCredential(auth, credential);
-      return res.user;
+
+      // On Android, Chrome is still in the foreground when the localhost callback fires.
+      // Wait for GlassWave to return to the foreground so Android's background network
+      // restriction doesn't block Firebase's token exchange (auth/network-request-failed).
+      if (typeof document !== "undefined" && document.hidden) {
+        await new Promise((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            document.removeEventListener("visibilitychange", onVis);
+            window.removeEventListener("focus", finish);
+            clearTimeout(timer);
+            setTimeout(resolve, 350);
+          };
+          const onVis = () => {
+            if (!document.hidden) finish();
+          };
+          const timer = setTimeout(finish, 12000);
+          document.addEventListener("visibilitychange", onVis);
+          window.addEventListener("focus", finish);
+        });
+      }
+
+      let lastErr = null;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+          const res = await signInWithCredential(auth, credential);
+          return res.user;
+        } catch (err) {
+          lastErr = err;
+          if (err?.code !== "auth/network-request-failed" || attempt === 3) {
+            throw err;
+          }
+          await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+        }
+      }
+      throw lastErr;
     } finally {
       if (activeAuthSessionId === started.session_id) {
         activeAuthSessionId = null;
