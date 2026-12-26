@@ -2420,9 +2420,13 @@ body.has-track.is-playing .np-cover-wrap {
     -webkit-backdrop-filter: none !important;
   }
 
+  body.focus-mode.focus-video-ready .ambient-bg {
+    opacity: 0 !important;
+  }
+
   .focus-bg-video {
-    filter: blur(16px) saturate(125%) brightness(0.65);
-    transform: scale(1.10) translateZ(0);
+    filter: blur(14px) saturate(125%) brightness(0.66);
+    transform: scale(1.08) translateZ(0);
   }
 
   .focus-exit-btn {

@@ -11,10 +11,9 @@ use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 const HEAD_PREBUFFER_BYTES: usize = 262_144; // 256 KB instant-start RAM buffer
-#[cfg(any(target_os = "android", target_os = "ios"))]
-const PROXY_CHUNK_BYTES: u64 = 393_216; // 384 KB low-latency chunks on mobile
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-const PROXY_CHUNK_BYTES: u64 = 524_288; // 512 KB bounded range chunks on desktop
+const CDN_CHUNK_BYTES: u64 = 1_048_576; // 1 MB fast CDN burst requests (streamed out in 16 KB slices)
+const VIDEO_CHUNK_BYTES: u64 = 2_097_152; // 2 MB streaming chunks for blurred background video
+const STREAM_SLICE_BYTES: usize = 16_384; // 16 KB incremental publish granularity
 const MAX_FULL_CACHE_BYTES: u64 = 32 * 1024 * 1024; // Cache full tracks up to 32 MB in RAM for <1 ms seeking
 const MAX_FULL_CACHED_TRACKS: usize = 3;
 
@@ -30,10 +29,66 @@ pub struct HeadChunk {
 #[derive(Debug)]
 pub struct ProgressiveState {
     pub data: Vec<u8>,
+    pub final_data: Option<Arc<Vec<u8>>>,
     pub total_len: Option<u64>,
     pub content_type: String,
     pub done: bool,
     pub failed: bool,
+}
+
+struct ProgressiveReader {
+    prog: ProgressiveCache,
+    pos: usize,
+    end_exclusive: usize,
+}
+
+impl Read for ProgressiveReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.end_exclusive || out.is_empty() {
+            return Ok(0);
+        }
+        let (lk, cv) = &*self.prog;
+        let deadline = Instant::now() + Duration::from_secs(18);
+        let mut st = lk
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            let slice: &[u8] = if let Some(ref full) = st.final_data {
+                full.as_slice()
+            } else {
+                st.data.as_slice()
+            };
+
+            if self.pos < slice.len() {
+                let avail_end = slice.len().min(self.end_exclusive);
+                let to_copy = (avail_end - self.pos).min(out.len());
+                out[..to_copy].copy_from_slice(&slice[self.pos..self.pos + to_copy]);
+                self.pos += to_copy;
+                return Ok(to_copy);
+            }
+
+            if st.done || st.failed {
+                return Ok(0);
+            }
+
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "progressive audio buffer timed out",
+                ));
+            };
+            let (ng, wr) = cv
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st = ng;
+            if wr.timed_out() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "progressive audio buffer timed out",
+                ));
+            }
+        }
+    }
 }
 
 pub type ProgressiveCache = Arc<(Mutex<ProgressiveState>, Condvar)>;
@@ -365,6 +420,7 @@ pub fn cache_full_track_async(agent: ureq::Agent, registry: StreamRegistry, sour
         let prog: ProgressiveCache = Arc::new((
             Mutex::new(ProgressiveState {
                 data: init_data,
+                final_data: None,
                 total_len: init_total,
                 content_type: init_ct,
                 done: false,
@@ -400,6 +456,9 @@ pub fn cache_full_track_async(agent: ureq::Agent, registry: StreamRegistry, sour
             lk.lock().ok().map(|s| s.data.len() as u64).unwrap_or(0)
         };
 
+        let mut consecutive_failures: u8 = 0;
+        let mut read_buf = [0u8; STREAM_SLICE_BYTES];
+
         loop {
             if ACTIVE_CACHE_GEN.load(Ordering::Relaxed) != my_gen {
                 mark_failed(&prog);
@@ -413,131 +472,133 @@ pub fn cache_full_track_async(agent: ureq::Agent, registry: StreamRegistry, sour
 
             let start = current_len;
             let end = match total_len {
-                Some(tot) => (start + PROXY_CHUNK_BYTES - 1).min(tot.saturating_sub(1)),
-                None => start + PROXY_CHUNK_BYTES - 1,
+                Some(tot) => (start + CDN_CHUNK_BYTES - 1).min(tot.saturating_sub(1)),
+                None => start + CDN_CHUNK_BYTES - 1,
             };
             let range_val = format!("bytes={start}-{end}");
 
-            let mut chunk_ok = false;
-            let mut full_200_done = false;
-            for attempt in 0..3u8 {
+            let call_agent = if consecutive_failures == 0 {
+                agent.clone()
+            } else {
+                thread::sleep(Duration::from_millis(180 * consecutive_failures as u64));
+                create_agent()
+            };
+
+            let Ok(resp) = fetch_upstream_range(
+                &call_agent,
+                &entry.stream_url,
+                &entry.http_headers,
+                Some(&range_val),
+            ) else {
+                consecutive_failures += 1;
+                if consecutive_failures >= 4 {
+                    mark_failed(&prog);
+                    return;
+                }
+                continue;
+            };
+
+            let status = resp.status();
+            if status != 206 && status != 200 {
+                mark_failed(&prog);
+                return;
+            }
+            if status == 200 && start > 0 {
+                mark_failed(&prog);
+                return;
+            }
+
+            let ct_header = resp.header("Content-Type").map(|s| s.to_string());
+
+            if total_len.is_none() {
+                let parsed_tot = resp
+                    .header("Content-Range")
+                    .and_then(|cr| cr.rsplit_once('/'))
+                    .and_then(|(_, tot)| tot.trim().parse::<u64>().ok())
+                    .or_else(|| {
+                        if status == 200 {
+                            resp.header("Content-Length")
+                                .and_then(|s| s.parse::<u64>().ok())
+                        } else {
+                            None
+                        }
+                    });
+                let Some(tot) = parsed_tot else {
+                    mark_failed(&prog);
+                    return;
+                };
+                if tot == 0 || tot > MAX_FULL_CACHE_BYTES {
+                    mark_failed(&prog);
+                    return;
+                }
+                total_len = Some(tot);
+                // Publish total_len immediately so ProgressiveReader can start streaming right away
+                let (lk, cv) = &*prog;
+                if let Ok(mut st) = lk.lock() {
+                    if let Some(ref ct) = ct_header {
+                        st.content_type = ct.clone();
+                    }
+                    st.total_len = Some(tot);
+                    st.data.reserve((tot as usize).saturating_sub(st.data.len()));
+                    cv.notify_all();
+                }
+            } else if let Some(ref ct) = ct_header {
+                let (lk, _) = &*prog;
+                if let Ok(mut st) = lk.lock() {
+                    st.content_type = ct.clone();
+                }
+            }
+
+            let max_chunk_bytes = if status == 200 {
+                MAX_FULL_CACHE_BYTES.saturating_sub(current_len)
+            } else {
+                end.saturating_sub(start) + 1
+            };
+
+            let mut reader = resp.into_reader().take(max_chunk_bytes);
+            let mut got_bytes: u64 = 0;
+
+            loop {
                 if ACTIVE_CACHE_GEN.load(Ordering::Relaxed) != my_gen {
                     mark_failed(&prog);
                     return;
                 }
-                if attempt > 0 {
-                    thread::sleep(Duration::from_millis(200 * attempt as u64));
-                }
-                let call_agent = if attempt == 0 {
-                    agent.clone()
-                } else {
-                    create_agent()
-                };
-                let Ok(resp) = fetch_upstream_range(
-                    &call_agent,
-                    &entry.stream_url,
-                    &entry.http_headers,
-                    Some(&range_val),
-                ) else {
-                    continue;
-                };
-                let status = resp.status();
-                if status != 206 && status != 200 {
-                    mark_failed(&prog);
-                    return;
-                }
-
-                let ct_header = resp.header("Content-Type").map(|s| s.to_string());
-
-                if total_len.is_none() {
-                    let parsed_tot = resp
-                        .header("Content-Range")
-                        .and_then(|cr| cr.rsplit_once('/'))
-                        .and_then(|(_, tot)| tot.trim().parse::<u64>().ok())
-                        .or_else(|| {
-                            if status == 200 {
-                                resp.header("Content-Length")
-                                    .and_then(|s| s.parse::<u64>().ok())
-                            } else {
-                                None
-                            }
-                        });
-                    let Some(tot) = parsed_tot else {
-                        mark_failed(&prog);
-                        return;
-                    };
-                    if tot == 0 || tot > MAX_FULL_CACHE_BYTES {
-                        mark_failed(&prog);
-                        return;
+                match reader.read(&mut read_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if current_len + n as u64 > MAX_FULL_CACHE_BYTES {
+                            mark_failed(&prog);
+                            return;
+                        }
+                        let (lk, cv) = &*prog;
+                        if let Ok(mut st) = lk.lock() {
+                            st.data.extend_from_slice(&read_buf[..n]);
+                            current_len = st.data.len() as u64;
+                            cv.notify_all();
+                        } else {
+                            mark_failed(&prog);
+                            return;
+                        }
+                        got_bytes += n as u64;
                     }
-                    total_len = Some(tot);
-                }
-
-                if status == 200 && start > 0 {
-                    mark_failed(&prog);
-                    return;
-                }
-
-                let expected_len = resp
-                    .header("Content-Length")
-                    .and_then(|s| s.parse::<usize>().ok());
-                let max_read = if status == 200 {
-                    MAX_FULL_CACHE_BYTES + 1
-                } else {
-                    end - start + 1
-                };
-
-                let mut chunk_buf = Vec::with_capacity(
-                    expected_len.unwrap_or((max_read as usize).min(PROXY_CHUNK_BYTES as usize)),
-                );
-                if resp
-                    .into_reader()
-                    .take(max_read)
-                    .read_to_end(&mut chunk_buf)
-                    .is_err()
-                {
-                    continue;
-                }
-                if chunk_buf.is_empty() {
-                    continue;
-                }
-                if let Some(exp) = expected_len {
-                    if chunk_buf.len() < exp {
-                        continue;
+                    Err(_) => {
+                        // Partial chunk drop: keep everything already published & resume from `current_len`
+                        break;
                     }
                 }
-                if current_len + chunk_buf.len() as u64 > MAX_FULL_CACHE_BYTES {
-                    mark_failed(&prog);
-                    return;
-                }
-
-                // Publish chunk immediately to the shared progressive buffer & wake any waiting reader
-                let (lk, cv) = &*prog;
-                if let Ok(mut st) = lk.lock() {
-                    if let Some(ct) = ct_header {
-                        st.content_type = ct;
-                    }
-                    st.total_len = total_len;
-                    st.data.extend_from_slice(&chunk_buf);
-                    current_len = st.data.len() as u64;
-                    cv.notify_all();
-                } else {
-                    mark_failed(&prog);
-                    return;
-                }
-
-                chunk_ok = true;
-                if status == 200 {
-                    full_200_done = true;
-                }
-                break;
             }
 
-            if !chunk_ok {
-                mark_failed(&prog);
-                return;
+            if got_bytes > 0 {
+                consecutive_failures = 0;
+            } else {
+                consecutive_failures += 1;
+                if consecutive_failures >= 4 {
+                    mark_failed(&prog);
+                    return;
+                }
             }
-            if full_200_done {
+
+            if status == 200 {
                 break;
             }
         }
@@ -551,14 +612,17 @@ pub fn cache_full_track_async(agent: ureq::Agent, registry: StreamRegistry, sour
             return;
         };
 
-        // Finalize progressive cache and promote into full_audio
-        let final_buf_and_ct: Option<(Vec<u8>, String)> = {
+        // Finalize progressive cache and promote into full_audio while keeping final_data accessible
+        // to any active ProgressiveReader still draining the stream.
+        let final_arc_and_ct: Option<(Arc<Vec<u8>>, String)> = {
             let (lk, cv) = &*prog;
             if let Ok(mut st) = lk.lock() {
                 if st.data.len() as u64 == tot {
+                    let arc = Arc::new(std::mem::take(&mut st.data));
+                    st.final_data = Some(arc.clone());
                     st.done = true;
                     cv.notify_all();
-                    Some((std::mem::take(&mut st.data), st.content_type.clone()))
+                    Some((arc, st.content_type.clone()))
                 } else {
                     st.failed = true;
                     cv.notify_all();
@@ -569,14 +633,14 @@ pub fn cache_full_track_async(agent: ureq::Agent, registry: StreamRegistry, sour
             }
         };
 
-        let Some((final_buf, final_ct)) = final_buf_and_ct else {
+        let Some((final_arc, final_ct)) = final_arc_and_ct else {
             return;
         };
 
         if let Ok(mut map) = registry.lock() {
             if let Some(existing) = map.get_mut(&source_id) {
                 existing.full_audio = Some(FullAudioCache {
-                    data: Arc::new(final_buf),
+                    data: final_arc,
                     content_type: final_ct,
                     cached_at: Instant::now(),
                 });
@@ -795,7 +859,7 @@ fn respond_ram_slice(
     let _ = request.respond(resp);
 }
 
-fn build_bounded_range(range_val: &str, known_total: Option<u64>) -> Option<String> {
+fn build_bounded_range(range_val: &str, known_total: Option<u64>, chunk_size: u64) -> Option<String> {
     let spec = range_val.strip_prefix("bytes=")?;
     let (start_s, end_s) = spec.split_once('-')?;
     if !end_s.is_empty() || start_s.is_empty() {
@@ -803,9 +867,9 @@ fn build_bounded_range(range_val: &str, known_total: Option<u64>) -> Option<Stri
     }
     let start: u64 = start_s.parse().ok()?;
     let chunk_end = match known_total {
-        Some(tot) if start < tot => (start + PROXY_CHUNK_BYTES - 1).min(tot - 1),
+        Some(tot) if start < tot => (start + chunk_size - 1).min(tot - 1),
         Some(_) => return None,
-        None => start + PROXY_CHUNK_BYTES - 1,
+        None => start + chunk_size - 1,
     };
     Some(format!("bytes={start}-{chunk_end}"))
 }
@@ -845,36 +909,34 @@ fn handle_proxy(
         return;
     }
 
-    // 2. Shared progressive RAM fast-path: serves immediately from the active downloader buffer
-    //    (waiting briefly if `<audio>` is right at the leading edge) so we never race YouTube with
-    //    duplicate competing connections or stall between chunks.
-    if let (Some(ref prog), Some(ref range_val)) = (&entry.progressive, &range_header) {
-        enum ProgHit {
-            Promoted,
-            Slice {
-                data: Vec<u8>,
+    // 2. Continuous ProgressiveReader fast-path: returns ONE unbroken HTTP 206/200 stream
+    //    backed by the active 16 KB incremental RAM downloader — zero chunk-boundary EOFs,
+    //    zero competing CDN connections, and zero mid-song freezes.
+    if let Some(ref prog) = entry.progressive {
+        enum ProgDecision {
+            Stream {
                 start: u64,
                 end: u64,
                 total: u64,
+                is_partial: bool,
                 content_type: String,
             },
+            OutOfRange(u64),
             Miss,
         }
 
-        let req_start = range_val
-            .strip_prefix("bytes=")
+        let req_start_opt = range_header
+            .as_deref()
+            .and_then(|r| r.strip_prefix("bytes="))
             .and_then(|s| s.split('-').next())
             .and_then(|s| s.parse::<u64>().ok());
 
-        let hit = if let Some(start) = req_start {
+        let decision = {
             let (lk, cv) = &**prog;
-            let deadline = Instant::now() + Duration::from_secs(6);
+            let deadline = Instant::now() + Duration::from_secs(8);
             if let Ok(mut st) = lk.lock() {
-                while !st.done
-                    && !st.failed
-                    && (st.data.len() as u64 <= start || st.total_len.is_none())
-                    && start <= (st.data.len() as u64).saturating_add(PROXY_CHUNK_BYTES)
-                {
+                // Wait briefly ONLY for initial Content-Range / total_len header
+                while !st.done && !st.failed && st.total_len.is_none() {
                     let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                         break;
                     };
@@ -887,84 +949,102 @@ fn handle_proxy(
                     }
                 }
 
-                if st.done {
-                    ProgHit::Promoted
-                } else if let Some(tot) = st.total_len {
-                    if start < st.data.len() as u64 {
+                if let Some(tot) = st.total_len {
+                    let avail = if let Some(ref full) = st.final_data {
+                        full.len() as u64
+                    } else {
+                        st.data.len() as u64
+                    };
+
+                    if let Some(ref range_val) = range_header {
                         if let Some((s, e)) = parse_range(range_val, tot) {
-                            let avail = st.data.len() as u64;
-                            let serve_end = e
-                                .min(avail - 1)
-                                .min(s.saturating_add(PROXY_CHUNK_BYTES - 1));
-                            ProgHit::Slice {
-                                data: st.data[(s as usize)..=(serve_end as usize)].to_vec(),
-                                start: s,
-                                end: serve_end,
-                                total: tot,
-                                content_type: st.content_type.clone(),
+                            // Use continuous progressive stream if already downloaded, done,
+                            // or within 384 KB of the active download frontier.
+                            let near_frontier = st.done
+                                || (!st.failed && s <= avail.saturating_add(393_216));
+                            if near_frontier {
+                                ProgDecision::Stream {
+                                    start: s,
+                                    end: e,
+                                    total: tot,
+                                    is_partial: true,
+                                    content_type: st.content_type.clone(),
+                                }
+                            } else {
+                                ProgDecision::Miss
                             }
+                        } else if req_start_opt.is_some() {
+                            ProgDecision::OutOfRange(tot)
                         } else {
-                            ProgHit::Miss
+                            ProgDecision::Miss
+                        }
+                    } else if !st.failed || st.done {
+                        ProgDecision::Stream {
+                            start: 0,
+                            end: tot.saturating_sub(1),
+                            total: tot,
+                            is_partial: false,
+                            content_type: st.content_type.clone(),
                         }
                     } else {
-                        ProgHit::Miss
+                        ProgDecision::Miss
                     }
                 } else {
-                    ProgHit::Miss
+                    ProgDecision::Miss
                 }
             } else {
-                ProgHit::Miss
+                ProgDecision::Miss
             }
-        } else {
-            ProgHit::Miss
         };
 
-        match hit {
-            ProgHit::Promoted => {
-                if let Some(fresh_entry) = get_upstream(registry, source_id) {
-                    if let Some(ref fa) = fresh_entry.full_audio {
-                        respond_ram_slice(
-                            request,
-                            &fa.data,
-                            fa.data.len() as u64,
-                            &fa.content_type,
-                            Some(range_val.as_str()),
-                            cors,
-                        );
-                        return;
-                    }
-                }
-            }
-            ProgHit::Slice {
-                data,
+        match decision {
+            ProgDecision::Stream {
                 start,
                 end,
                 total,
+                is_partial,
                 content_type,
             } => {
-                let cr_val = format!("bytes {start}-{end}/{total}");
-                let cache_hdr = Header::from_bytes(
-                    &b"Cache-Control"[..],
-                    &b"private, max-age=3600"[..],
-                )
-                .unwrap();
-                let accept_ranges =
-                    Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap();
-                let mut resp = Response::from_data(data)
-                    .with_status_code(StatusCode(206))
-                    .with_header(cors)
-                    .with_header(accept_ranges)
-                    .with_header(cache_hdr);
+                let len = (end - start + 1) as usize;
+                let reader = ProgressiveReader {
+                    prog: prog.clone(),
+                    pos: start as usize,
+                    end_exclusive: (end + 1) as usize,
+                };
+                let mut headers = vec![
+                    cors,
+                    Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap(),
+                    Header::from_bytes(&b"Cache-Control"[..], &b"private, max-age=3600"[..])
+                        .unwrap(),
+                ];
                 if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes()) {
-                    resp = resp.with_header(h);
+                    headers.push(h);
                 }
+                let status_code = if is_partial {
+                    let cr_val = format!("bytes {start}-{end}/{total}");
+                    if let Ok(h) = Header::from_bytes(&b"Content-Range"[..], cr_val.as_bytes()) {
+                        headers.push(h);
+                    }
+                    StatusCode(206)
+                } else {
+                    StatusCode(200)
+                };
+                let resp = Response::new(status_code, headers, reader, Some(len), None);
+                let _ = request.respond(resp);
+                return;
+            }
+            ProgDecision::OutOfRange(tot) => {
+                let cr_val = format!("bytes */{tot}");
+                let mut resp = Response::empty(StatusCode(416))
+                    .with_header(cors)
+                    .with_header(Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]).unwrap());
                 if let Ok(h) = Header::from_bytes(&b"Content-Range"[..], cr_val.as_bytes()) {
                     resp = resp.with_header(h);
                 }
                 let _ = request.respond(resp);
                 return;
             }
-            ProgHit::Miss => {}
+            ProgDecision::Miss => {}
         }
     }
 
@@ -985,12 +1065,18 @@ fn handle_proxy(
         }
     }
 
-    // 3. Uncached CDN range request: convert open-ended `bytes=X-` into a fast bounded 1 MB
-    //    chunk so YouTube/CDN bursts at full speed instead of throttling playback rate.
+    // 4. Direct streaming CDN pass-through (used for Focus Mode background video and uncached
+    //    far-ahead seeks). Streams bytes immediately as they arrive without blocking `read_to_end`.
+    let is_video = source_id.starts_with("video::");
+    let chunk_size = if is_video {
+        VIDEO_CHUNK_BYTES
+    } else {
+        CDN_CHUNK_BYTES
+    };
     let known_total = entry.head_chunk.as_ref().map(|h| h.total_len);
     let bounded = range_header
         .as_deref()
-        .and_then(|r| build_bounded_range(r, known_total));
+        .and_then(|r| build_bounded_range(r, known_total, chunk_size));
 
     let effective_range = bounded.as_deref().or(range_header.as_deref());
 
@@ -1052,7 +1138,7 @@ fn handle_proxy(
             .header("Content-Type")
             .map(|s| s.to_string())
             .or_else(|| entry.content_type.clone())
-            .unwrap_or_else(|| "audio/mp4".to_string());
+            .unwrap_or_else(|| if is_video { "video/mp4" } else { "audio/mp4" }.to_string());
         let cr_opt = upstream_resp.header("Content-Range").map(|s| s.to_string());
 
         let mut headers = vec![
@@ -1073,34 +1159,7 @@ fn handle_proxy(
             headers.push(h);
         }
 
-        // Buffer bounded chunks (<= 2 MB) completely into RAM before responding so WebView2
-        // NEVER receives a truncated mid-body TCP EOF that freezes HTMLMediaElement playback.
-        let should_buffer = content_len.map(|n| n <= (PROXY_CHUNK_BYTES as usize) * 2).unwrap_or(false);
-        if should_buffer {
-            let expected = content_len.unwrap_or(0);
-            let mut body = Vec::with_capacity(expected);
-            let read_ok = upstream_resp
-                .into_reader()
-                .take((PROXY_CHUNK_BYTES * 2) + 1)
-                .read_to_end(&mut body)
-                .is_ok();
-            if !read_ok || body.len() < expected {
-                last_status = 502;
-                continue;
-            }
-            let body_len = body.len();
-            let resp = Response::new(
-                StatusCode(status),
-                headers,
-                std::io::Cursor::new(body),
-                Some(body_len),
-                None,
-            );
-            let _ = request.respond(resp);
-            return;
-        }
-
-        let reader = upstream_resp.into_reader();
+        let reader = std::io::BufReader::with_capacity(32_768, upstream_resp.into_reader());
         let resp = Response::new(StatusCode(status), headers, reader, content_len, None);
         let _ = request.respond(resp);
         return;

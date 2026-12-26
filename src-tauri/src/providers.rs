@@ -1068,11 +1068,12 @@ fn resolve_youtube_mobile(video_id: &str) -> Result<ResolvedAudio, String> {
                 .get("height")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as u32;
+            // Blurred 70% backdrop looks identical at 240p-360p while cutting bandwidth & decode load 4x
             let mut vscore: i32 = match height {
-                340..=540 => 115,
-                240..=339 => 90,
-                541..=720 => 82,
-                1..=239 => 40,
+                220..=380 => 130,
+                140..=219 => 105,
+                381..=480 => 82,
+                481..=720 => 40,
                 _ => 10,
             };
             if base_mime == "video/mp4" && mime_raw.contains("avc1") {

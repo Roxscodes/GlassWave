@@ -257,12 +257,24 @@ function startAudioWatchdog() {
   }, 1000);
 }
 
+let lastVideoHardSeekAt = 0;
+let videoLoadDelayTimer = null;
+
+function setFocusVideoReady(ready) {
+  focusVideoBackdrop?.classList.toggle("ready", Boolean(ready));
+  document.body.classList.toggle("focus-video-ready", Boolean(ready));
+}
+
 function clearFocusVideo() {
+  clearTimeout(videoLoadDelayTimer);
+  videoLoadDelayTimer = null;
   currentVideoUrl = null;
   loadedVideoUrl = null;
-  focusVideoBackdrop?.classList.remove("ready");
+  lastVideoHardSeekAt = 0;
+  setFocusVideoReady(false);
   if (focusBgVideo) {
     focusBgVideo.pause();
+    focusBgVideo.playbackRate = 1.0;
     if (focusBgVideo.getAttribute("src")) {
       focusBgVideo.removeAttribute("src");
       focusBgVideo.load();
@@ -273,32 +285,69 @@ function clearFocusVideo() {
 function syncFocusVideoTime(targetSec, force = false) {
   if (!focusBgVideo || !state.focusMode || !loadedVideoUrl) return;
   if (!Number.isFinite(targetSec) || targetSec < 0) return;
-  if (focusBgVideo.readyState < 1) return;
+  if (focusBgVideo.readyState < 1 || focusBgVideo.seeking) return;
+
   const maxDur = Number.isFinite(focusBgVideo.duration) && focusBgVideo.duration > 0
     ? Math.max(0, focusBgVideo.duration - 0.1)
     : targetSec;
   const clamped = Math.min(targetSec, maxDur);
-  if (force || Math.abs((focusBgVideo.currentTime || 0) - clamped) > 0.45) {
+  const drift = clamped - (focusBgVideo.currentTime || 0);
+  const absDrift = Math.abs(drift);
+  const now = performance.now();
+
+  // Only hard-seek on explicit seek/open (`force`) or large drift (> 2.5s, throttled to once per 4s).
+  // Hard-seeking more often flushes Android MediaCodec keyframes and causes video micro-freezes.
+  if (force || (absDrift > 2.5 && now - lastVideoHardSeekAt > 4000)) {
+    lastVideoHardSeekAt = now;
     try {
+      focusBgVideo.playbackRate = 1.0;
       focusBgVideo.currentTime = clamped;
     } catch {}
+    return;
+  }
+
+  // Smooth drift correction via playbackRate (zero decoder flush, zero stutter)
+  if (!focusBgVideo.paused) {
+    if (drift > 0.35) {
+      if (focusBgVideo.playbackRate !== 1.06) focusBgVideo.playbackRate = 1.06;
+    } else if (drift < -0.35) {
+      if (focusBgVideo.playbackRate !== 0.94) focusBgVideo.playbackRate = 0.94;
+    } else if (absDrift < 0.20 && focusBgVideo.playbackRate !== 1.0) {
+      focusBgVideo.playbackRate = 1.0;
+    }
   }
 }
 
 function updateFocusVideoPlayback() {
   if (!focusBgVideo) return;
   if (!state.focusMode || !currentVideoUrl) {
+    clearTimeout(videoLoadDelayTimer);
+    videoLoadDelayTimer = null;
     focusBgVideo.pause();
-    if (!currentVideoUrl) focusVideoBackdrop?.classList.remove("ready");
+    focusBgVideo.playbackRate = 1.0;
+    if (!currentVideoUrl) setFocusVideoReady(false);
     return;
   }
 
   if (loadedVideoUrl !== currentVideoUrl) {
-    loadedVideoUrl = currentVideoUrl;
-    focusVideoBackdrop?.classList.remove("ready");
-    focusBgVideo.muted = true;
-    focusBgVideo.src = currentVideoUrl;
-    focusBgVideo.load();
+    clearTimeout(videoLoadDelayTimer);
+    const targetUrl = currentVideoUrl;
+    const startLoad = () => {
+      if (!state.focusMode || currentVideoUrl !== targetUrl) return;
+      loadedVideoUrl = targetUrl;
+      lastVideoHardSeekAt = 0;
+      setFocusVideoReady(false);
+      focusBgVideo.muted = true;
+      focusBgVideo.playbackRate = 1.0;
+      focusBgVideo.src = targetUrl;
+      focusBgVideo.load();
+    };
+    if (isMobileWebView) {
+      // Give audio 250ms head start on mobile so it grabs network + decoder cleanly first
+      videoLoadDelayTimer = setTimeout(startLoad, 250);
+    } else {
+      startLoad();
+    }
     return;
   }
 
@@ -325,17 +374,23 @@ if (focusBgVideo) {
     } else {
       focusBgVideo.pause();
     }
-    focusVideoBackdrop?.classList.add("ready");
+    setFocusVideoReady(true);
+  });
+  focusBgVideo.addEventListener("canplay", () => {
+    if (!state.focusMode || !loadedVideoUrl) return;
+    if (isAudioActivelyPlaying() && focusBgVideo.paused) {
+      focusBgVideo.play().catch(() => {});
+    }
   });
   focusBgVideo.addEventListener("playing", () => {
     if (!state.focusMode || !loadedVideoUrl || !isAudioActivelyPlaying()) {
       focusBgVideo.pause();
       return;
     }
-    focusVideoBackdrop?.classList.add("ready");
+    setFocusVideoReady(true);
   });
   focusBgVideo.addEventListener("error", () => {
-    focusVideoBackdrop?.classList.remove("ready");
+    setFocusVideoReady(false);
   });
 }
 let lyricRafId = null;
@@ -2357,13 +2412,28 @@ document.getElementById("focusRepeatBtn")?.addEventListener("click", () => {
 audio.ontimeupdate = () => {
   if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
   if (scrubState.canvas || pendingSeekTime !== null) return;
+  if (!audio.paused && audio.readyState >= 3) {
+    isAudioBuffering = false;
+  }
   updateTimeLabels(audio.currentTime, audio.duration);
   if (audio.paused) redrawStaticTimeline();
   syncActiveLyric(audio.currentTime, false);
-  if (state.focusMode && focusBgVideo && loadedVideoUrl && !focusBgVideo.paused && !focusBgVideo.seeking) {
-    syncFocusVideoTime(audio.currentTime, false);
+  if (state.focusMode && focusBgVideo && loadedVideoUrl) {
+    if (isAudioActivelyPlaying() && focusBgVideo.paused && focusBgVideo.readyState >= 2) {
+      focusBgVideo.play().catch(() => {});
+    }
+    if (!focusBgVideo.paused && !focusBgVideo.seeking) {
+      syncFocusVideoTime(audio.currentTime, false);
+    }
   }
 };
+
+audio.addEventListener("canplay", () => {
+  if (!audio.paused && !audio.ended) {
+    isAudioBuffering = false;
+    updateFocusVideoPlayback();
+  }
+});
 
 audio.addEventListener("seeked", () => {
   if (pendingSeekTime !== null || resumeAfterSeek) {
@@ -2406,11 +2476,9 @@ audio.addEventListener("waiting", () => {
   focusBgVideo?.pause();
 });
 
-audio.addEventListener("stalled", () => {
-  if (audio.paused || audio.ended || isRecoveringAudio) return;
-  isAudioBuffering = true;
-  focusBgVideo?.pause();
-});
+// Note: HTMLMediaElement `stalled` only means network fetch paused (normal when buffer is full).
+// Never pause video or mark audio buffering on `stalled` — let `waiting` & the watchdog handle real stalls.
+audio.addEventListener("stalled", () => {});
 
 audio.addEventListener("error", () => {
   focusBgVideo?.pause();
