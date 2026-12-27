@@ -863,8 +863,9 @@ object MusicProviders {
         for (line in raw.lines()) {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
-            offsetRegex.matchEntire(trimmed)?.let { m ->
-                offsetSecs = (m.groupValues[1].toFloatOrNull() ?: 0f) / 1000f
+            val offsetMatch = offsetRegex.matchEntire(trimmed)
+            if (offsetMatch != null) {
+                offsetSecs = (offsetMatch.groupValues[1].toFloatOrNull() ?: 0f) / 1000f
                 continue
             }
             val matches = tagRegex.findAll(trimmed).toList()

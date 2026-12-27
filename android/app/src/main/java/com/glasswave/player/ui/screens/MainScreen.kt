@@ -157,6 +157,7 @@ import com.glasswave.player.ui.theme.TextPrimary
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
@@ -383,7 +384,7 @@ fun GlassWaveRootScreen(onMinimizeToBackground: () -> Unit) {
                     Box(modifier = Modifier.navigationBarsPadding()) {
                         GlassPlayerBar(
                             playback = playback,
-                            isCurrentLiked = playback.currentTrack?.sourceId in likedTrackIds,
+                            isCurrentLiked = playback.currentTrack?.sourceId?.let { it in likedTrackIds } == true,
                             onOpenFocus = { if (playback.currentTrack != null) focusMode = true },
                             onToggleLike = { playback.currentTrack?.let { toggleLike(it) } },
                             onOpenSleepTimer = { showSleepTimerSheet = true },
@@ -425,7 +426,8 @@ fun GlassWaveRootScreen(onMinimizeToBackground: () -> Unit) {
                                 textAlign = TextAlign.Center,
                                 modifier = Modifier.weight(1f),
                             )
-                            if (user == null) {
+                            val currentUser = user
+                            if (currentUser == null) {
                                 Row(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(999.dp))
@@ -460,9 +462,9 @@ fun GlassWaveRootScreen(onMinimizeToBackground: () -> Unit) {
                                         .padding(horizontal = 10.dp, vertical = 5.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    if (user!!.photoUrl.isNotBlank()) {
+                                    if (currentUser.photoUrl.isNotBlank()) {
                                         AsyncImage(
-                                            model = user!!.photoUrl,
+                                            model = currentUser.photoUrl,
                                             contentDescription = null,
                                             modifier = Modifier.size(18.dp).clip(CircleShape),
                                             contentScale = ContentScale.Crop,
@@ -647,7 +649,7 @@ fun GlassWaveRootScreen(onMinimizeToBackground: () -> Unit) {
         ) {
             FocusModeScreen(
                 playback = playback,
-                isLiked = playback.currentTrack?.sourceId in likedTrackIds,
+                isLiked = playback.currentTrack?.sourceId?.let { it in likedTrackIds } == true,
                 onClose = { focusMode = false },
                 onToggleLike = { playback.currentTrack?.let { toggleLike(it) } },
                 onOpenSleepTimer = { showSleepTimerSheet = true },
@@ -710,7 +712,7 @@ fun GlassWaveRootScreen(onMinimizeToBackground: () -> Unit) {
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        val secStr = String.format("%+.1fs", playback.lyricOffsetMs / 1000f)
+                        val secStr = String.format(Locale.US, "%+.1fs", playback.lyricOffsetMs / 1000f)
                         Text("Lyric timing: $secStr", color = TextMuted, fontSize = 12.sp)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             TextButton(onClick = { PlaybackEngine.adjustLyricOffset(-500L) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
@@ -784,9 +786,10 @@ fun GlassWaveRootScreen(onMinimizeToBackground: () -> Unit) {
                     Text("Sleep Timer", color = TextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                 }
                 Spacer(Modifier.height(4.dp))
+                val remMs = playback.sleepTimerRemainingMs
                 val statusLabel = when {
                     playback.sleepTimerEndOfTrack -> "Stops automatically when the current song ends"
-                    playback.sleepTimerRemainingMs != null -> "Fades out & pauses in ${formatTimeMs(playback.sleepTimerRemainingMs!!)}"
+                    remMs != null -> "Fades out & pauses in ${formatTimeMs(remMs)}"
                     else -> "Smoothly fades volume down over the final 10 seconds"
                 }
                 Text(statusLabel, color = if (playback.isSleepTimerActive) AccentCyan else TextMuted, fontSize = 13.sp)
@@ -1866,9 +1869,10 @@ private fun FocusModeScreen(
     ) {
         AmbientBackdrop(artworkUrl = track?.thumbnailUrl)
 
-        if (playback.bgVideoEnabled && !playback.videoUrl.isNullOrBlank()) {
+        val bgVideoUrl = playback.videoUrl
+        if (playback.bgVideoEnabled && !bgVideoUrl.isNullOrBlank()) {
             FocusBackgroundVideo(
-                videoUrl = playback.videoUrl,
+                videoUrl = bgVideoUrl,
                 headers = playback.videoHeaders,
                 isPlaying = playback.isPlaying,
                 positionMs = playback.positionMs,
