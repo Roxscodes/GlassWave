@@ -68,6 +68,16 @@ class MainActivity : ComponentActivity() {
         controllerFuture = MediaController.Builder(this, sessionToken).buildAsync()
     }
 
+    override fun onResume() {
+        super.onResume()
+        CloudSyncRepository.setAppInForeground(true)
+    }
+
+    override fun onPause() {
+        CloudSyncRepository.setAppInForeground(false)
+        super.onPause()
+    }
+
     override fun onStop() {
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null

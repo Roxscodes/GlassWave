@@ -10,6 +10,7 @@ import com.glasswave.player.model.Playlist
 import com.glasswave.player.model.Track
 import com.glasswave.player.model.makeTrackDocId
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
@@ -22,13 +23,16 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -72,6 +76,12 @@ object CloudSyncRepository {
 
     private val _authStatus = MutableStateFlow<String?>(null)
     val authStatus: StateFlow<String?> = _authStatus.asStateFlow()
+
+    private val _isAppInForeground = MutableStateFlow(true)
+
+    fun setAppInForeground(inForeground: Boolean) {
+        _isAppInForeground.value = inForeground
+    }
 
     private var playlistsReg: ListenerRegistration? = null
     private var recentsReg: ListenerRegistration? = null
@@ -415,7 +425,7 @@ object CloudSyncRepository {
             authServer = it
         }
         val sessionId = UUID.randomUUID().toString().replace("-", "")
-        val port = server.start(sessionId)
+        val port = withContext(Dispatchers.IO) { server.start(sessionId) }
         val authUrl = "http://localhost:$port/auth?session=$sessionId"
 
         withContext(Dispatchers.Main) {
@@ -430,13 +440,45 @@ object CloudSyncRepository {
 
         try {
             val tokens = withTimeout(180_000L) { server.awaitTokens() }
+            _authStatus.value = "Returning to app..."
+
+            // Wait until GlassWave is back in the foreground so Android/One UI lifts
+            // background network restrictions before Firebase exchanges the credential.
+            if (!_isAppInForeground.value) {
+                withTimeoutOrNull(15_000L) {
+                    _isAppInForeground.first { it }
+                }
+            }
+            // Brief settle delay so Android's network stack unfreezes sockets after resume
+            delay(450L)
+
             _authStatus.value = "Completing sign-in..."
             val cred = GoogleAuthProvider.getCredential(tokens.first, tokens.second)
-            val result = auth.signInWithCredential(cred).await()
-            val firebaseUser = result.user ?: error("Google Sign-In returned no user")
-            _authStatus.value = null
-            firebaseUser.toCloudUser()
+
+            var lastErr: Exception? = null
+            val retryDelaysMs = longArrayOf(800L, 1500L, 2400L, 3500L)
+            for (attempt in 0..retryDelaysMs.size) {
+                try {
+                    val result = auth.signInWithCredential(cred).await()
+                    val firebaseUser = result.user ?: error("Google Sign-In returned no user")
+                    _authStatus.value = null
+                    return@runCatching firebaseUser.toCloudUser()
+                } catch (e: Exception) {
+                    lastErr = e
+                    val isNetworkErr = e is FirebaseNetworkException ||
+                        e is java.io.IOException ||
+                        (e.message?.contains("network", ignoreCase = true) == true) ||
+                        (e.message?.contains("timeout", ignoreCase = true) == true)
+                    if (!isNetworkErr || attempt >= retryDelaysMs.size) {
+                        throw e
+                    }
+                    _authStatus.value = "Reconnecting (${attempt + 1}/${retryDelaysMs.size})..."
+                    delay(retryDelaysMs[attempt])
+                }
+            }
+            throw (lastErr ?: IllegalStateException("Google Sign-In failed"))
         } finally {
+            delay(250L)
             server.close()
             if (authServer === server) authServer = null
             _authStatus.value = null
@@ -667,18 +709,22 @@ private class LocalAuthServer {
         const cred = GoogleAuthProvider.credentialFromResult(result);
         const idToken = cred?.idToken || "";
         const accessToken = cred?.accessToken || "";
-        // Best-effort localhost POST (never blocks or throws Failed to fetch)
-        try {
-          fetch("/auth/callback", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ session, idToken: idToken || null, accessToken: accessToken || null })
-          }).catch(() => {});
-        } catch {}
-        statusEl.className = "status ok";
-        statusEl.textContent = "Signed in! Returning to GlassWave...";
         const qs = new URLSearchParams({ session, idToken, accessToken }).toString();
-        window.location.href = "glasswave://auth-done?" + qs;
+        const deepLink = "glasswave://auth-done?" + qs;
+        statusEl.className = "status ok";
+        statusEl.innerHTML = 'Signed in! Returning to GlassWave...<br/><a href="' + deepLink + '" style="color:#38bdf8;font-weight:700;display:inline-block;margin-top:10px;">Tap here if not redirected</a>';
+        // Launch deep link FIRST so Android immediately brings GlassWave to the foreground
+        window.location.href = deepLink;
+        // Backup localhost POST in case the browser delays custom URL schemes
+        setTimeout(() => {
+          try {
+            fetch("/auth/callback", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ session, idToken: idToken || null, accessToken: accessToken || null })
+            }).catch(() => {});
+          } catch {}
+        }, 350);
       } catch (err) {
         btn.disabled = false;
         statusEl.className = "status err";
