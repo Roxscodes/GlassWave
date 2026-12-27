@@ -26,7 +26,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        CloudSyncRepository.init()
+        CloudSyncRepository.init(applicationContext)
         intent?.data?.takeIf { it.scheme == "glasswave" }?.let {
             CloudSyncRepository.completeAuthFromDeepLink(it)
         }

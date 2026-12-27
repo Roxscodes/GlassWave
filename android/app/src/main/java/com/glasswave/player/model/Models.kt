@@ -51,18 +51,28 @@ data class PlaybackSnapshot(
     val durationMs: Long = 0L,
     val shuffle: Boolean = false,
     val repeat: Boolean = false,
+    val autoplayRadio: Boolean = true,
+    val isFetchingRadio: Boolean = false,
+    val bgVideoEnabled: Boolean = true,
+    val sleepTimerEndMs: Long? = null,
+    val sleepTimerEndOfTrack: Boolean = false,
+    val sleepTimerRemainingMs: Long? = null,
     val lyrics: List<LyricLine> = emptyList(),
+    val lyricOffsetMs: Long = 0L,
     val videoUrl: String? = null,
     val videoHeaders: Map<String, String> = emptyMap(),
     val errorMessage: String? = null,
 ) {
     val currentTrack: Track?
         get() = queue.getOrNull(currentIndex)
+
+    val isSleepTimerActive: Boolean
+        get() = sleepTimerEndOfTrack || (sleepTimerEndMs != null && (sleepTimerRemainingMs ?: 0L) > 0L)
 }
 
 /**
  * Exact same dual-hash track document ID as Windows GlassWave's dist/cloudSync.js
- * so playlists and recent plays sync 1-to-1 across Windows and Android.
+ * so playlists, Liked Songs, and recent plays sync 1-to-1 across Windows and Android.
  */
 fun makeTrackDocId(sourceId: String): String {
     var h1 = 0x811c9dc5u.toInt()

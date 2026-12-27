@@ -62,19 +62,38 @@ object CloudSyncRepository {
     private val _activePlaylistTracks = MutableStateFlow<List<Track>>(emptyList())
     val activePlaylistTracks: StateFlow<List<Track>> = _activePlaylistTracks.asStateFlow()
 
+    const val LIKED_PLAYLIST_ID = "pl_liked_songs"
+
+    private val _likedTracks = MutableStateFlow<List<Track>>(emptyList())
+    val likedTracks: StateFlow<List<Track>> = _likedTracks.asStateFlow()
+
+    private val _likedTrackIds = MutableStateFlow<Set<String>>(emptySet())
+    val likedTrackIds: StateFlow<Set<String>> = _likedTrackIds.asStateFlow()
+
     private val _authStatus = MutableStateFlow<String?>(null)
     val authStatus: StateFlow<String?> = _authStatus.asStateFlow()
 
     private var playlistsReg: ListenerRegistration? = null
     private var recentsReg: ListenerRegistration? = null
+    private var likedReg: ListenerRegistration? = null
     private var activeTracksReg: ListenerRegistration? = null
     private var initialized = false
+    private var appContext: Context? = null
 
     private var authServer: LocalAuthServer? = null
 
-    fun init() {
+    fun init(context: Context? = null) {
+        if (context != null) {
+            appContext = context.applicationContext
+        }
         if (initialized) return
         initialized = true
+
+        appContext?.let { ctx ->
+            val local = PlaybackPrefs.loadLocalLikes(ctx)
+            _likedTracks.value = local
+            _likedTrackIds.value = local.map { it.sourceId }.toSet()
+        }
 
         auth.addAuthStateListener { fa ->
             val u = fa.currentUser
@@ -84,6 +103,11 @@ object CloudSyncRepository {
                 _playlists.value = emptyList()
                 _recentTracks.value = emptyList()
                 _activePlaylistTracks.value = emptyList()
+                appContext?.let { ctx ->
+                    val local = PlaybackPrefs.loadLocalLikes(ctx)
+                    _likedTracks.value = local
+                    _likedTrackIds.value = local.map { it.sourceId }.toSet()
+                }
             } else {
                 _user.value = u.toCloudUser()
                 scope.launch {
@@ -106,6 +130,7 @@ object CloudSyncRepository {
     private fun stopListeners() {
         playlistsReg?.remove(); playlistsReg = null
         recentsReg?.remove(); recentsReg = null
+        likedReg?.remove(); likedReg = null
         activeTracksReg?.remove(); activeTracksReg = null
     }
 
@@ -171,6 +196,21 @@ object CloudSyncRepository {
                     .sortedByDescending { it.playedAtMs }
                     .take(16)
                 _recentTracks.value = tracks
+            }
+
+        likedReg = db.collection("users").document(uid)
+            .collection("playlists").document(LIKED_PLAYLIST_ID)
+            .collection("tracks")
+            .whereEqualTo("ownerId", uid)
+            .limit(200)
+            .addSnapshotListener { snap, _ ->
+                snap ?: return@addSnapshotListener
+                val tracks = snap.documents
+                    .mapNotNull { it.toTrackOrNull() }
+                    .sortedByDescending { it.addedAtMs }
+                _likedTracks.value = tracks
+                _likedTrackIds.value = tracks.map { it.sourceId }.toSet()
+                appContext?.let { PlaybackPrefs.saveLocalLikes(it, tracks) }
             }
 
         _activePlaylistId.value?.let { subscribePlaylistTracks(it) }
@@ -408,6 +448,53 @@ object CloudSyncRepository {
         val accessToken = uri.getQueryParameter("accessToken")?.takeIf { it.isNotBlank() && it != "null" }
         if (idToken != null || accessToken != null) {
             authServer?.completeFromDeepLink(idToken, accessToken)
+        }
+    }
+
+    /**
+     * Toggles a track in Liked Songs. Syncs live to Firestore (`playlists/pl_liked_songs`) when
+     * signed in (so it works with existing Firestore rules and syncs to Windows too!) and also
+     * saves locally for instant offline support. Returns true if now liked, false if unliked.
+     */
+    suspend fun toggleLikeTrack(track: Track): Result<Boolean> = runCatching {
+        val currentlyLiked = track.sourceId in _likedTrackIds.value
+        val uid = auth.currentUser?.uid
+
+        if (uid == null) {
+            val updated = if (currentlyLiked) {
+                _likedTracks.value.filterNot { it.sourceId == track.sourceId }
+            } else {
+                listOf(track) + _likedTracks.value.filterNot { it.sourceId == track.sourceId }
+            }
+            _likedTracks.value = updated
+            _likedTrackIds.value = updated.map { it.sourceId }.toSet()
+            appContext?.let { PlaybackPrefs.saveLocalLikes(it, updated) }
+            return@runCatching !currentlyLiked
+        }
+
+        // Ensure the cloud Liked Songs playlist doc exists first
+        val plRef = db.collection("users").document(uid)
+            .collection("playlists").document(LIKED_PLAYLIST_ID)
+        val exists = runCatching { plRef.get().await().exists() }.getOrDefault(false)
+        if (!exists) {
+            plRef.set(
+                mapOf(
+                    "ownerId" to uid,
+                    "name" to "Liked Songs",
+                    "coverUrl" to track.thumbnailUrl.orEmpty().take(500),
+                    "trackCount" to 0,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                )
+            ).await()
+        }
+
+        if (currentlyLiked) {
+            removeTrackFromPlaylist(LIKED_PLAYLIST_ID, track.sourceId).getOrThrow()
+            false
+        } else {
+            addTrackToPlaylist(LIKED_PLAYLIST_ID, track).getOrThrow()
+            true
         }
     }
 

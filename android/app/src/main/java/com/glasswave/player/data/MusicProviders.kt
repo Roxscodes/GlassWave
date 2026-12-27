@@ -546,62 +546,327 @@ object MusicProviders {
         return ResolvedStream(streamUrl, "audio/mpeg", mapOf("User-Agent" to "GlassWave/1.0"))
     }
 
-    suspend fun fetchLyrics(artist: String, title: String): List<LyricLine> = withContext(Dispatchers.IO) {
-        val clean = cleanSongTitle(title)
-        val (resolvedArtist, resolvedTitle) = if (" - " in clean) {
-            val idx = clean.indexOf(" - ")
-            clean.substring(0, idx).trim() to clean.substring(idx + 3).trim()
-        } else {
-            artist.trim() to clean
+    suspend fun fetchTrendingTracks(limit: Int = 10): List<Track> = withContext(Dispatchers.IO) {
+        val url = "https://api.audius.co/v1/tracks/trending?limit=$limit&app_name=GlassWave"
+        val req = Request.Builder().url(url).header("User-Agent", "GlassWave/1.0").build()
+        val body = runCatching {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use ""
+                resp.body?.string().orEmpty()
+            }
+        }.getOrDefault("")
+        val arr = runCatching { JSONObject(body).optJSONArray("data") }.getOrNull() ?: return@withContext emptyList()
+        val out = mutableListOf<Track>()
+        for (i in 0 until minOf(arr.length(), limit)) {
+            val item = arr.optJSONObject(i) ?: continue
+            val id = item.optString("id").takeIf { it.isNotBlank() } ?: continue
+            val artObj = item.optJSONObject("artwork")
+            val thumb = artObj?.optString("480x480")?.takeIf { it.isNotBlank() }
+                ?: artObj?.optString("150x150")?.takeIf { it.isNotBlank() }
+            out.add(
+                Track(
+                    sourceId = "audius://$id",
+                    platform = "audius",
+                    title = item.optString("title", "Untitled"),
+                    artist = item.optJSONObject("user")?.optString("name", "Audius Artist") ?: "Audius Artist",
+                    durationSecs = item.optLong("duration").takeIf { it > 0 },
+                    thumbnailUrl = thumb,
+                    audiusId = id,
+                )
+            )
+        }
+        out
+    }
+
+    /**
+     * Fetches similar tracks for Spotify-style Autoplay Radio when the queue finishes.
+     * Uses YouTube InnerTube `/next` RD Radio Mix first, falling back to artist/similar search.
+     */
+    suspend fun fetchSimilarTracks(
+        seed: Track,
+        excludeSourceIds: Set<String>,
+        limit: Int = 8,
+    ): List<Track> = withContext(Dispatchers.IO) {
+        val seenIds = excludeSourceIds.toMutableSet()
+        seenIds.add(seed.sourceId)
+        val seenTitles = mutableSetOf(cleanSongTitle(seed.title).lowercase())
+        val out = mutableListOf<Track>()
+
+        val vid = seed.videoId?.takeIf { it.isNotBlank() } ?: extractYouTubeId(seed.sourceId)
+        if (vid != null) {
+            runCatching {
+                val body = JSONObject().apply {
+                    put("videoId", vid)
+                    put("playlistId", "RD$vid")
+                    put("context", JSONObject().put("client", JSONObject().apply {
+                        put("clientName", "WEB")
+                        put("clientVersion", "2.20250201.00.00")
+                        put("hl", "en")
+                        put("gl", "US")
+                    }))
+                }
+                val req = Request.Builder()
+                    .url("https://www.youtube.com/youtubei/v1/next?prettyPrint=false")
+                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36")
+                    .header("Accept", "application/json")
+                    .post(body.toString().toRequestBody(JSON_MEDIA))
+                    .build()
+                val json = http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) null else JSONObject(resp.body?.string().orEmpty())
+                }
+                if (json != null) {
+                    collectRadioRenderers(json, limit, seenIds, seenTitles, out)
+                }
+            }
         }
 
-        val getUrl = "https://lrclib.net/api/get?artist_name=${enc(resolvedArtist)}&track_name=${enc(resolvedTitle)}"
-        val directRaw = runCatching {
-            val req = Request.Builder().url(getUrl).header("User-Agent", "GlassWave/1.0").build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                val obj = JSONObject(resp.body?.string().orEmpty())
-                obj.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
-                    ?: obj.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
+        if (out.size < 3) {
+            val cleanArtist = cleanArtistName(seed.artist)
+            val fallbackQuery = if (cleanArtist.isNotBlank() && !cleanArtist.equals("YouTube", true)) {
+                "$cleanArtist songs mix"
+            } else {
+                "${cleanSongTitle(seed.title)} similar songs"
             }
-        }.getOrNull()
+            val candidates = runCatching {
+                if (seed.platform == "audius") searchAudius(cleanArtist.ifBlank { seed.title }, limit + 4)
+                else searchYouTube(fallbackQuery, limit + 6)
+            }.getOrDefault(emptyList())
 
-        val rawText = directRaw ?: runCatching {
-            val q = "$resolvedArtist $resolvedTitle".trim()
+            for (t in candidates) {
+                if (out.size >= limit) break
+                val normTitle = cleanSongTitle(t.title).lowercase()
+                if (t.sourceId in seenIds || normTitle in seenTitles) continue
+                seenIds.add(t.sourceId)
+                seenTitles.add(normTitle)
+                out.add(t)
+            }
+        }
+        out
+    }
+
+    private fun collectRadioRenderers(
+        node: Any?,
+        limit: Int,
+        seenIds: MutableSet<String>,
+        seenTitles: MutableSet<String>,
+        out: MutableList<Track>,
+    ) {
+        if (out.size >= limit || node == null) return
+        when (node) {
+            is JSONObject -> {
+                if (node.has("playlistPanelVideoRenderer")) {
+                    parseRadioVideoRenderer(node.optJSONObject("playlistPanelVideoRenderer"))?.let { t ->
+                        val normTitle = cleanSongTitle(t.title).lowercase()
+                        if (t.sourceId !in seenIds && normTitle !in seenTitles) {
+                            seenIds.add(t.sourceId)
+                            seenTitles.add(normTitle)
+                            out.add(t)
+                        }
+                    }
+                    return
+                }
+                if (node.has("compactVideoRenderer")) {
+                    parseRadioVideoRenderer(node.optJSONObject("compactVideoRenderer"))?.let { t ->
+                        val normTitle = cleanSongTitle(t.title).lowercase()
+                        if (t.sourceId !in seenIds && normTitle !in seenTitles) {
+                            seenIds.add(t.sourceId)
+                            seenTitles.add(normTitle)
+                            out.add(t)
+                        }
+                    }
+                    return
+                }
+                val keys = node.keys()
+                while (keys.hasNext() && out.size < limit) {
+                    collectRadioRenderers(node.opt(keys.next()), limit, seenIds, seenTitles, out)
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    if (out.size >= limit) break
+                    collectRadioRenderers(node.opt(i), limit, seenIds, seenTitles, out)
+                }
+            }
+        }
+    }
+
+    private fun parseRadioVideoRenderer(vr: JSONObject?): Track? {
+        vr ?: return null
+        val vid = vr.optString("videoId").takeIf { it.isNotBlank() } ?: return null
+        val title = vr.optJSONObject("title")?.optString("simpleText")?.takeIf { it.isNotBlank() }
+            ?: vr.optJSONObject("title")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text")?.takeIf { it.isNotBlank() }
+            ?: return null
+        val artist = vr.optJSONObject("shortBylineText")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text")
+            ?: vr.optJSONObject("longBylineText")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text")
+            ?: "YouTube"
+        val lenStr = vr.optJSONObject("lengthText")?.optString("simpleText").orEmpty()
+        val dur = parseHmsDuration(lenStr)
+        // Skip full 1-hour mixes/streams in radio autoplay
+        if (dur != null && dur > 660L) return null
+        return Track(
+            sourceId = "https://www.youtube.com/watch?v=$vid",
+            platform = "youtube",
+            title = title,
+            artist = artist,
+            durationSecs = dur,
+            thumbnailUrl = "https://i.ytimg.com/vi/$vid/hqdefault.jpg",
+            videoId = vid,
+        )
+    }
+
+    suspend fun fetchLyrics(
+        artist: String,
+        title: String,
+        durationSecs: Long? = null,
+    ): List<LyricLine> = withContext(Dispatchers.IO) {
+        val cleanTitle = cleanSongTitle(title)
+        val cleanArt = cleanArtistName(artist)
+
+        val splitSeparators = listOf(" - ", " – ", " — ", " | ")
+        var resolvedArtist = cleanArt
+        var resolvedTitle = cleanTitle
+        for (sep in splitSeparators) {
+            val idx = cleanTitle.indexOf(sep)
+            if (idx > 0) {
+                resolvedArtist = cleanArtistName(cleanTitle.substring(0, idx))
+                resolvedTitle = cleanSongTitle(cleanTitle.substring(idx + sep.length))
+                break
+            }
+        }
+
+        val primaryArtist = resolvedArtist
+            .split(Regex("\\s*(?:,|&| x | and | feat\\.? | ft\\.? )\\s*", RegexOption.IGNORE_CASE))
+            .firstOrNull()?.trim().orEmpty().ifBlank { resolvedArtist }
+
+        // 1. Exact LRCLIB /api/get with duration (accept immediately ONLY if syncedLyrics is returned!)
+        var fallbackPlain: String? = null
+        val exactCandidates = buildList {
+            if (resolvedArtist.isNotBlank() && resolvedTitle.isNotBlank()) add(resolvedArtist to resolvedTitle)
+            if (primaryArtist.isNotBlank() && primaryArtist != resolvedArtist && resolvedTitle.isNotBlank()) {
+                add(primaryArtist to resolvedTitle)
+            }
+        }
+
+        for ((art, trk) in exactCandidates) {
+            val durParam = if (durationSecs != null && durationSecs > 0L) "&duration=$durationSecs" else ""
+            val getUrl = "https://lrclib.net/api/get?artist_name=${enc(art)}&track_name=${enc(trk)}$durParam"
+            val obj = runCatching {
+                val req = Request.Builder().url(getUrl).header("User-Agent", "GlassWave/1.0").build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) null else JSONObject(resp.body?.string().orEmpty())
+                }
+            }.getOrNull() ?: continue
+
+            val synced = obj.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
+            if (synced != null) {
+                return@withContext parseLrc(synced)
+            }
+            if (fallbackPlain == null) {
+                fallbackPlain = obj.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
+            }
+        }
+
+        // 2. Smart LRCLIB /api/search scored by synced availability + closest duration + title/artist match
+        val searchQueries = linkedSetOf<String>().apply {
+            if (resolvedArtist.isNotBlank() && resolvedTitle.isNotBlank()) add("$resolvedArtist $resolvedTitle")
+            if (primaryArtist.isNotBlank() && resolvedTitle.isNotBlank()) add("$primaryArtist $resolvedTitle")
+            if (resolvedTitle.isNotBlank()) add(resolvedTitle)
+        }
+
+        var bestSynced: String? = null
+        var bestSyncedScore = Int.MIN_VALUE
+
+        for (q in searchQueries) {
             val searchUrl = "https://lrclib.net/api/search?q=${enc(q)}"
-            val req = Request.Builder().url(searchUrl).header("User-Agent", "GlassWave/1.0").build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                val arr = JSONArray(resp.body?.string().orEmpty())
-                var bestPlain: String? = null
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val synced = obj.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
-                    if (synced != null) return@use synced
-                    if (bestPlain == null) {
-                        bestPlain = obj.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
+            val arr = runCatching {
+                val req = Request.Builder().url(searchUrl).header("User-Agent", "GlassWave/1.0").build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) null else JSONArray(resp.body?.string().orEmpty())
+                }
+            }.getOrNull() ?: continue
+
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val synced = obj.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
+                val plain = obj.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
+                if (synced == null) {
+                    if (fallbackPlain == null && plain != null) fallbackPlain = plain
+                    continue
+                }
+
+                val candTitle = obj.optString("trackName").lowercase()
+                val candArtist = obj.optString("artistName").lowercase()
+                val candDur = obj.optDouble("duration", -1.0)
+
+                var score = 100
+                if (durationSecs != null && durationSecs > 0L && candDur > 0.0) {
+                    val diff = kotlin.math.abs(candDur - durationSecs.toDouble())
+                    score += when {
+                        diff <= 2.5 -> 600
+                        diff <= 6.0 -> 450
+                        diff <= 14.0 -> 250
+                        diff <= 25.0 -> 80
+                        else -> -250
                     }
                 }
-                bestPlain
+                val wantTitle = resolvedTitle.lowercase()
+                val wantArt = primaryArtist.lowercase()
+                if (wantTitle.isNotBlank() && (candTitle == wantTitle || candTitle.contains(wantTitle) || wantTitle.contains(candTitle))) {
+                    score += 220
+                }
+                if (wantArt.isNotBlank() && (candArtist.contains(wantArt) || wantArt.contains(candArtist))) {
+                    score += 180
+                }
+                if (score > bestSyncedScore) {
+                    bestSyncedScore = score
+                    bestSynced = synced
+                }
             }
-        }.getOrNull() ?: return@withContext emptyList()
 
-        parseLrc(rawText)
+            // Stop early if we found a high-confidence duration-matched synced lyric
+            if (bestSynced != null && bestSyncedScore >= 550) break
+        }
+
+        val chosen = bestSynced ?: fallbackPlain ?: return@withContext emptyList()
+        parseLrc(chosen)
+    }
+
+    private fun cleanArtistName(artist: String): String {
+        return artist
+            .replace(Regex("\\s*-\\s*Topic$", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("VEVO$", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s+Official$", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 
     private fun cleanSongTitle(title: String): String {
         return title
-            .replace(Regex("\\s*[\\[(][^\\])]*(official|video|audio|lyrics|lyric|hd|4k|mv|visualizer|remix|remaster|live|feat\\.?|ft\\.?)[^\\])]*[\\])]", RegexOption.IGNORE_CASE), "")
+            .replace(
+                Regex(
+                    "\\s*[\\[(][^\\])]*(official|video|audio|lyrics|lyric|hd|4k|mv|visuali[sz]er|remix|remaster|live|feat\\.?|ft\\.?|prod\\.?|music video|color coded)[^\\])]*[\\])]",
+                    RegexOption.IGNORE_CASE,
+                ),
+                "",
+            )
+            .replace(Regex("\\s+(?:feat\\.?|ft\\.?)\\s+.*$", RegexOption.IGNORE_CASE), "")
             .replace(Regex("\\s+"), " ")
             .trim()
     }
 
     private fun parseLrc(raw: String): List<LyricLine> {
-        val tagRegex = Regex("\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?]")
+        val tagRegex = Regex("\\[(\\d{1,2}):(\\d{2})(?:[.:](\\d{1,3}))?]")
+        val offsetRegex = Regex("^\\[offset:([+-]?\\d+)]$", RegexOption.IGNORE_CASE)
+        var offsetSecs = 0f
         val lines = mutableListOf<LyricLine>()
+
         for (line in raw.lines()) {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
+            offsetRegex.matchEntire(trimmed)?.let { m ->
+                offsetSecs = (m.groupValues[1].toFloatOrNull() ?: 0f) / 1000f
+                continue
+            }
             val matches = tagRegex.findAll(trimmed).toList()
             if (matches.isNotEmpty()) {
                 val text = tagRegex.replace(trimmed, "").trim()
@@ -616,7 +881,8 @@ object MusicProviders {
                         3 -> (fracStr.toFloatOrNull() ?: 0f) / 1000f
                         else -> 0f
                     }
-                    lines.add(LyricLine(mins * 60f + secs + frac, text))
+                    val t = (mins * 60f + secs + frac - offsetSecs).coerceAtLeast(0f)
+                    lines.add(LyricLine(t, text))
                 }
             } else if (!trimmed.startsWith("[")) {
                 lines.add(LyricLine(null, trimmed))
